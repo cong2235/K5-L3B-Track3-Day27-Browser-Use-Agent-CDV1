@@ -5,7 +5,7 @@ Chiến lược (giữ trọn bằng chứng, chỉ bỏ nhiễu):
     `<room_context>`, alerts/statuses, danh sách `interactive_refs` (mỗi ref 1 dòng JSON gọn, không thụt lề).
   - RÚT GỌN: `<progress_log>` chỉ còn rooms_completed + 8 hành động gần nhất (các trường cốt lõi) + page_events;
     `<verified_facts>` / `<unverified_hypotheses>` chỉ còn key/value/status/kênh (bỏ khối bằng chứng dài);
-    `visible_text` cắt ở 3.500 ký tự.
+    `visible_text` giữ đầu và cuối trang khi vượt 3.500 ký tự để còn đọc được cận cảnh mở sau cùng.
   - Không bao giờ chèn mật khẩu/OTP (các khối nguồn vốn không có), lỗi bất kỳ -> trả `default_prompt`.
 """
 from __future__ import annotations
@@ -78,7 +78,12 @@ def _trim_text(prompt: str, limit: int) -> str:
     m = re.search(r"visible_text:\n(.*?)\n\ninteractive_refs:", prompt, re.S)
     if not m or len(m.group(1)) <= limit:
         return prompt
-    return prompt[: m.start(1)] + m.group(1)[:limit] + " …(đã cắt)" + prompt[m.end(1):]
+    text = m.group(1)
+    marker = "\n…(đã lược phần giữa)…\n"
+    head = limit // 3
+    tail = limit - head - len(marker)
+    excerpt = text[:head] + marker + text[-tail:] if tail > 0 else text[:limit]
+    return prompt[: m.start(1)] + excerpt + prompt[m.end(1):]
 
 
 def compress_context(

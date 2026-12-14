@@ -180,9 +180,9 @@ def room_signature(snapshot: Mapping[str, Any]) -> tuple[str, frozenset[str]]:
 # ----------------------------------------------------------------------------- phân loại phòng
 _ROOM_KEYWORDS: dict[str, tuple[str, ...]] = {
     "login": ("tien sanh", "kiem the", "kiosk", "dang nhap", "the thanh vien", "check-in", "checkin"),
-    "shelf": ("muc luc", "ngan the", "den ban", "hop khoa", "to dan", "gia trung bay", "ke sach", "o khoa"),
-    "chamber": ("khi ap", "quy che", "ho so an ban", "tu kinh", "bao quan", "bao goi"),
-    "cashier": ("thu ngan", "khay vi", "so giao dich", "dat coc", "cong chinh"),
+    "shelf": ("muc luc", "ngan the", "den ban", "hop khoa", "to dan", "gia trung bay", "ke sach", "o khoa", "thu thu", "ngan keo"),
+    "chamber": ("khi ap", "quy che", "ho so an ban", "tu kinh", "bao quan", "bao goi", "quy tac", "luu tru", "dieu khien"),
+    "cashier": ("thu ngan", "khay vi", "so giao dich", "dat coc", "cong chinh", "thanh toan", "bien lai"),
 }
 
 
@@ -212,6 +212,8 @@ def classify_room(snapshot: Mapping[str, Any]) -> str:
     if any(len(v) >= 2 and k for k, v in btn_regions.items()) and combos:
         score["chamber"] += 3
     names_attr = {fold(r.get("name_attr")) for r in refs}
+    if names_attr & {"package", "cabinet"} and combos:
+        score["chamber"] += 5
     if names_attr & {"wallet_source", "return_pledge", "receiver", "amount", "artifact_stamp"}:
         score["cashier"] += 3
     if any(has_any(n, ("tai khoan nhan", "so tien coc", "thanh toan")) for n in folded_names):
@@ -256,7 +258,7 @@ def _value_after_label(text: str, label_keywords: Sequence[str], value_re: re.Pa
 
 ACCOUNT_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b")
 AMOUNT_RE = re.compile(r"\d{1,3}(?:[.,\s]\d{3})+|\d{4,}")
-RECEIVER_LABELS = ("tai khoan nhan", "tk nhan", "so tai khoan nhan", "receiver account")
+RECEIVER_LABELS = ("tai khoan nhan", "tk nhan", "tai khoan thu huong", "tk thu huong", "receiver account")
 AMOUNT_LABELS = ("muc coc", "so tien coc", "tien coc quy dinh", "deposit amount")
 
 
@@ -326,7 +328,8 @@ def stamp_from_unlock(text: str, statuses: Sequence[str] = ()) -> str:
     return found[0] if len(found) == 1 else ""
 
 
-_REQUEST_HINTS = ("lay giup", "nho ban", "rut giup", "tim giup", "hay chon", "hay lay", "chon dung cuon")
+_REQUEST_HINTS = ("lay giup", "nho ban", "rut giup", "tim giup", "hay chon", "hay lay", "chon dung cuon",
+                  "an ban can tim", "cuon can lay", "sach can tim")
 
 
 def extract_librarian_request(text: str) -> str:
@@ -334,10 +337,12 @@ def extract_librarian_request(text: str) -> str:
     lines = lines_of(text)
     best = ""
     for i, ln in enumerate(lines):
-        if not has_any(fold(ln), _REQUEST_HINTS):
+        f = fold(ln)
+        description = "bia" in f.split() and has_any(f, ("dau sap", "niem phong", "dap noi", "hoa tiet", "mau "))
+        if not description and not has_any(f, _REQUEST_HINTS):
             continue
         cand = ln
-        if len(ln) < 40 and i + 1 < len(lines):  # dòng tiêu đề ngắn 'Đêm nay nhờ bạn lấy giúp:' -> lấy dòng kế
+        if not description and len(ln) < 40 and i + 1 < len(lines):
             cand = lines[i + 1]
         if len(cand) > len(best):
             best = cand

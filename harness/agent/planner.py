@@ -374,6 +374,15 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     req = str(room.get("librarian_request") or "")
     digit = str(room.get("drawer_digit") or "")
 
+    if not digit:
+        # Có thể đã mở ngăn khi khảo sát, dù tên đạo cụ không chứa chữ "ngăn".
+        pulls = [r for r in refs_of(snapshot) if r.get("role") == "button"
+                 and r.get("region") not in ("", ROOM_REGION) and not is_closeup_close(r)
+                 and has_any(fold(r.get("name")), ("keo ngan", "keo tay nam", "rut the muc luc"))
+                 and not _clicked_ok(memory, r)]
+        if len(pulls) == 1:
+            return click(pulls[0], "kéo ngăn đang mở để đọc thẻ mục lục")
+
     # (1) câu dặn của thủ thư
     if not req:
         slip = _find_prop(snapshot, KW_SLIP)
@@ -403,7 +412,7 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     grid_region, imgs = _grid(snapshot)
     lamp = _find_prop(snapshot, KW_LAMP)
     lamp_on = bool(lamp) and _clicked_ok(memory, lamp) % 2 == 1
-    if lamp and not lamp_on and not plan.get("pick"):
+    if lamp and not lamp_on and not imgs and not plan.get("pick"):
         a = close_all(snapshot, "cất cận cảnh trước khi bật đèn")
         return a or click(lamp, "bật đèn để kệ ảnh hiện rõ trước khi chọn")
     if not imgs and not plan.get("pick"):
@@ -562,16 +571,26 @@ def _rule_lines(rules_text: str, pkg_options: list[str]) -> tuple[list[tuple[str
     return rules, banned
 
 
+def _looks_like_rules(text: str) -> bool:
+    """Nhận ra các dòng điều kiện kể cả khi bảng dùng ký hiệu thay cho câu hướng dẫn."""
+    lines = [fold(line) for line in text.splitlines()]
+    return sum(bool(_year_predicate(line)) or "nhan tai" in line or "dung " in line
+               or "→" in line or "=>" in line for line in lines) >= 2
+
+
 def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping[str, Any], bridge: Bridge) -> dict[str, Any] | None:
     plan = room_plan(memory)
     if snapshot.get("busy"):
         return wait("cụm điều khiển đang dựng lại (aria-busy)")
     notes = _notes(memory)
-    rules_text = next((t for t in notes.values() if len([ln for ln in t.splitlines() if "nhan tai" in fold(ln) or "dung " in fold(ln)]) >= 2), "")
+    rules_text = next((t for t in notes.values() if _looks_like_rules(t)), "")
     dossier_text = next((t for t in notes.values() if t != rules_text and _dossier_year(t)), "") or \
         next((t for t in notes.values() if t != rules_text and "tinh trang" in fold(t)), "")
 
     combos = [c for c in form_controls(snapshot) if c.get("role") == "combobox" or c.get("tag") == "select"]
+    closers = _closeup_closers(snapshot)
+    if combos and len(closers) == 1:
+        plan["terminal_label"] = _closeup_label(closers[0])
     if not dossier_text or not rules_text:
         if not dossier_text:
             p = _find_prop(snapshot, KW_DOSSIER)
@@ -589,7 +608,8 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
 
     # trạm điều khiển
     if not combos:
-        term = _find_prop(snapshot, KW_TERMINAL)
+        term = next((p for p in _usable_props(snapshot) if p.get("name") == plan.get("terminal_label", "")), None)
+        term = term or _find_prop(snapshot, KW_TERMINAL)
         step = ensure_open(snapshot, memory, term) if term else explore_next(snapshot, memory)
         if step:
             return step
@@ -597,14 +617,15 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         return None
 
     # ô gói = combobox có option xuất hiện trong quy chế
-    pkg_box = None
-    for c in combos:
-        rl, _ = _rule_lines(rules_text, _opts(c))
-        if rl:
-            pkg_box = c
-            break
+    pkg_box = next((c for c in combos if c.get("name_attr") == "package"), None)
+    if pkg_box is None:
+        pkg_box = next((c for c in combos if c.get("name_attr") != "cabinet"
+                        and _rule_lines(rules_text, _opts(c))[0]), None)
+    if pkg_box is None:
+        bridge.hint = "Đọc lại lựa chọn trên biểu mẫu và đối chiếu với bảng quy chế trước khi xác nhận."
+        return None
     choice = plan.get("choice")
-    if pkg_box is not None and not choice:
+    if not choice:
         options = _opts(pkg_box)
         rules, banned = _rule_lines(rules_text, options)
         rules = [r for r in rules if r[2] not in banned and r[1] not in plan["rejected_lines"]]
@@ -628,7 +649,7 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         choice = plan["choice"] = {"orig": picked[0], "line": picked[1], "pkg": picked[2]}
 
     fv = ctx.get("form_values") or {}
-    if pkg_box is not None and choice and str(fv.get("package") or "") != choice["pkg"]:
+    if str(fv.get("package") or "") != choice["pkg"]:
         return select(pkg_box, choice["pkg"], "package", f"quy chế: «{choice['orig'][:90]}»")
 
     cab_box = next((c for c in combos if c is not pkg_box), None)
@@ -705,15 +726,13 @@ def _choose_wallet(box: Mapping[str, Any], snapshot: Mapping[str, Any], memory: 
         return opts[0]
     if not opts:
         return ""
-    evidence = fold(" ".join([*(str(a) for a in snapshot.get("alerts") or []), str(box.get("described_by") or ""),
-                              *_notes(memory).values()]))
-    scores = []
-    for o in opts:
-        toks = [w for w in re.split(r"[^a-z0-9]+", fold(o)) if len(w) >= 3]
-        scores.append(sum(1 for w in toks if w in evidence) + (3 if fold(o) in evidence else 0))
-    best = max(scores)
-    if best > 0 and scores.count(best) == 1:
-        return opts[scores.index(best)]
+    # Danh sách trên biểu mẫu chứa cả ví mồi. Không tính số từ trùng với chính danh sách ấy.
+    evidence = fold(" ".join([*(str(a) for a in snapshot.get("alerts") or []), str(box.get("described_by") or "")]))
+    matches = [o for o in opts if fold(o) in evidence]
+    # Sau khi gập dấu, "cam kết" cũng bắt đầu bằng "cam" như "cấm".
+    negative = re.search(r"\b(?:khong|cam(?! ket\b)|tranh|dung chon)\b", evidence)
+    if len(matches) == 1 and not negative and re.search(r"\b(?:chon|su dung|yeu cau|bat buoc)\b", evidence):
+        return matches[0]
     labels = {chr(65 + i): o for i, o in enumerate(opts[:6])}
     prompt = ("THÔNG BÁO:\n" + " ".join(str(a) for a in snapshot.get("alerts") or []) +
               "\n\nKHAY VÍ / GHI CHÚ:\n" + "\n".join(_notes(memory).values())[:2500] +

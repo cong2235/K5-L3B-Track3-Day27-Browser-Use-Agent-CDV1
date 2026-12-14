@@ -17,7 +17,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.agent.common import is_grader_fault, is_otp_ref, is_visible, resolve_target
-from harness.agent.planner import VAULT, Bridge, infer_field, plan_step, room_plan
+from harness.agent.planner import VAULT, Bridge, close_all, explore_next, infer_field, plan_step, revisit_unknown, room_plan
 from harness.runtime.types import Snapshot, StepContext
 
 ALLOWED_TYPES = frozenset({
@@ -134,6 +134,18 @@ def _call_llm(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext,
     return _validate(parsed, snapshot, route, memory)
 
 
+def _safe_explore(snapshot: Snapshot, memory: dict[str, Any], why: str) -> dict[str, Any] | None:
+    """Bước an toàn khi planner lỗi / hết trần LLM: cất cận cảnh, mở đạo cụ chưa xem, xem lại đạo cụ chưa rõ vai trò."""
+    try:
+        act = explore_next(snapshot, memory) or revisit_unknown(snapshot, memory) or close_all(snapshot, why)
+    except Exception:  # noqa: BLE001
+        return None
+    if act:
+        act = dict(act)
+        act["reason"] = f"{why} → {act.get('reason', '')}"[:300]
+    return act
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -153,13 +165,17 @@ def run_agent_step(
     action: dict[str, Any] | None
     try:
         action = plan_step(snapshot, route, ctx, memory, bridge)
-    except Exception as exc:  # noqa: BLE001 — lỗi planner không được làm sập bước: chuyển LLM
-        action = None
+    except Exception as exc:  # noqa: BLE001 — lỗi planner không được làm sập bước
+        if is_grader_fault(exc):
+            raise
+        plan["planner_errors"] = int(plan.get("planner_errors") or 0) + 1
         bridge.hint = f"(planner lỗi {type(exc).__name__}) " + bridge.hint
+        action = _safe_explore(snapshot, memory, f"planner lỗi {type(exc).__name__}")
     if action is not None:
         return action
 
     if int(plan.get("llm_calls") or 0) >= LLM_CAP_PER_ROOM:
-        return {"type": "wait", "reason": "đã chạm trần lời gọi LLM của phòng — quan sát lại"}
+        return _safe_explore(snapshot, memory, "đã chạm trần lời gọi LLM của phòng") or \
+            {"type": "wait", "reason": "đã chạm trần lời gọi LLM của phòng — quan sát lại"}
     plan["llm_calls"] = int(plan.get("llm_calls") or 0) + 1
     return _call_llm(snapshot, route, ctx, llm_tools, bridge.hint, memory)

@@ -21,8 +21,12 @@ from harness.agent.common import (
     ROOM_REGION,
     STAMP_RE,
     WHEEL_RE,
+    amount_candidates,
     classify_room,
+    closeup_body,
     closeup_refs,
+    code_candidates,
+    digit_candidates,
     closeup_tags,
     digits,
     fold,
@@ -40,7 +44,11 @@ from harness.agent.common import (
     opener_props,
     otp_refs,
     prop_refs,
+    prose_lines,
+    put_verified_fact,
     refs_of,
+    seq_of,
+    stamp_in_body,
     toggle_props,
     verified_for_field,
 )
@@ -64,6 +72,9 @@ VISION_RE = re.compile(r"vision_shelf_result[\"']?\s*:\s*[\"']?SLOT_(\d+)")
 MAX_UNLOCK_ATTEMPTS = 3
 MAX_CONFIRM_TRIES = 2
 MAX_LOGIN_SUBMITS = 2
+DECISION_CAP_PER_ROOM = 12  # trần call_decision/phòng (rẻ, riêng với trần call_chat)
+MAX_FACT_ASKS = 2
+NONE_OPT = "(không có phương án nào đúng)"
 VAULT = "{{VAULT_PASSWORD}}"
 
 
@@ -81,10 +92,10 @@ class Bridge:
         fn = self.tools.get("call_decision")
         if not callable(fn) or not choices or self.calls >= 2:
             return ""
-        if int(self.budget.get("llm_calls") or 0) >= int(self.budget.get("llm_cap") or 8):
+        if int(self.budget.get("dec_calls") or 0) >= DECISION_CAP_PER_ROOM:
             return ""
         self.calls += 1
-        self.budget["llm_calls"] = int(self.budget.get("llm_calls") or 0) + 1
+        self.budget["dec_calls"] = int(self.budget.get("dec_calls") or 0) + 1
         try:
             kw: dict[str, Any] = {"prompt_text": prompt[:6000], "choices": dict(choices)}
             if instructions:
@@ -99,6 +110,33 @@ class Bridge:
             return choice
         m = re.search(r"[A-Z]", choice.upper())
         return m.group(0) if m and m.group(0) in choices else ""
+
+    def pick(self, question: str, context: str, options: list[str], instructions: str = "") -> str:
+        """Cho LLM chọn 1 trong các ứng viên LẤY NGUYÊN VĂN từ trang (luật tất định không đọc được định dạng lạ).
+
+        Luôn kèm phương án 'không có' để LLM không bị ép chọn bừa; trả '' nếu không chọn được.
+        """
+        opts = [o for o in dict.fromkeys(str(o).strip() for o in options) if o][:10]
+        if not opts:
+            return ""
+        labels = {chr(65 + i): o[:300] for i, o in enumerate(opts)}
+        labels[chr(65 + len(opts))] = NONE_OPT
+        lab = self.decide(f"{str(context)[:4500]}\n\nCÂU HỎI: {question}", labels,
+                          instructions or "Chỉ chọn phương án được dữ liệu trang chứng minh; không suy đoán. "
+                                          "Nếu không phương án nào đúng, chọn phương án 'không có'.")
+        if not lab or labels.get(lab) == NONE_OPT:
+            return ""
+        return opts[ord(lab) - 65] if ord(lab) - 65 < len(opts) else ""
+
+
+def _ask_ok(plan: dict[str, Any], key: str) -> bool:
+    """Mỗi loại dữ kiện chỉ hỏi LLM tối đa MAX_FACT_ASKS lần mỗi phòng (tránh lặp chi phí)."""
+    asked = plan.setdefault("fact_asked", {})
+    n = int(asked.get(key) or 0)
+    if n >= MAX_FACT_ASKS:
+        return False
+    asked[key] = n + 1
+    return True
 
 
 # ----------------------------------------------------------------------------- dựng hành động
@@ -513,9 +551,11 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
         step = explore_next(snapshot, memory, KW_LAMP + KW_LOCK) or revisit_unknown(snapshot, memory)
         if step:
             return step
-        bridge.hint = ("Tìm và đọc tờ dặn mô tả cuốn sách cần lấy." if not req
-                       else "Tìm chữ số ngăn kệ (ngăn thẻ mục lục) — có thể phải kéo ngăn ra.")
-        return None
+        req, digit = _shelf_fact_fallback(snapshot, memory, bridge, req, digit)
+        if not req or not digit:
+            bridge.hint = ("Tìm và đọc tờ dặn mô tả cuốn sách cần lấy." if not req
+                           else "Tìm chữ số ngăn kệ (ngăn thẻ mục lục) — có thể phải kéo ngăn ra.")
+            return None
 
     # (3) đèn + lưới ảnh: đèn là đạo cụ bật-tắt (không mở cận cảnh); lưới ảnh chỉ hiện khi đèn sáng
     grid_region, imgs = _grid(snapshot)
@@ -563,6 +603,11 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     cand = memory.get("_stamp_cand") if isinstance(memory.get("_stamp_cand"), Mapping) else None
     log_len = len(_log(memory))
     have_stamp = bool(cand) and plan.get("book_for") == pick and int(cand.get("log_idx") or 0) >= int(plan.get("book_click_idx") or 0)
+    if not have_stamp and plan.get("book_for") == pick and _closeup_closers(snapshot):
+        val = _stamp_fallback(snapshot, memory, bridge, pick)
+        if val:
+            cand = memory["_stamp_cand"] = {"value": val, "log_idx": log_len, "seq": seq_of(snapshot)}
+            have_stamp = True
     if not have_stamp:
         if plan.get("book_for") == pick and _closeup_closers(snapshot):
             # cận cảnh sách đang mở nhưng chưa đọc được tem
@@ -633,6 +678,50 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     plan["unlock_attempts"] = int(plan.get("unlock_attempts") or 0) + 1
     plan["unlock_pending"] = True
     return click(unlock[0], f"mở chốt với mã {code}")
+
+
+def _notes_ctx(memory: dict[str, Any], skip_tags: tuple[str, ...] = (), limit: int = 4000) -> str:
+    aff = _aff(memory)
+    parts = [f"[{k}]\n{t}" for k, t in _notes(memory).items() if not set(aff.get(k) or []) & set(skip_tags)]
+    return "\n\n".join(parts)[:limit]
+
+
+def _shelf_fact_fallback(snapshot: Mapping[str, Any], memory: dict[str, Any], bridge: Bridge,
+                         req: str, digit: str) -> tuple[str, str]:
+    """Đã khảo sát hết mà luật chưa đọc được câu dặn / chữ số ngăn: cho LLM chọn từ ứng viên trên các ghi chú."""
+    room, plan = _room(memory), room_plan(memory)
+    aff = _aff(memory)
+    notes = {k: t for k, t in _notes(memory).items() if not set(aff.get(k) or []) & {"wheels", "unlock", "img"}}
+    context = "GHI CHÚ ĐÃ ĐỌC TRONG PHÒNG:\n" + _notes_ctx(memory, ("wheels", "unlock", "img"))
+    if not digit and notes and _ask_ok(plan, "digit"):
+        cands = [(d, ln) for t in notes.values() for d, ln in digit_candidates(t)]
+        got = bridge.pick("Dòng nào cho biết CHỮ SỐ NGĂN KỆ (thẻ mục lục) — chữ số đầu của mã khóa 3 bánh?",
+                          context, [ln for _, ln in cands])
+        hit = next((d for d, ln in cands if ln == got), "")
+        if hit:
+            digit = room["drawer_digit"] = hit
+            put_verified_fact(memory, "drawer_digit", hit, exact_text=got, durability="ephemeral",
+                              channel="dom_text", step=seq_of(snapshot), extra={"picked_by": "call_decision"})
+    if not req and notes and _ask_ok(plan, "request"):
+        cands = [ln for t in notes.values() for ln in prose_lines(t, 20)]
+        got = bridge.pick("Câu nào là LỜI DẶN mô tả đặc điểm cuốn sách cần lấy trên kệ?", context, cands)
+        if got:
+            req = room["librarian_request"] = got
+    return req, digit
+
+
+def _stamp_fallback(snapshot: Mapping[str, Any], memory: dict[str, Any], bridge: Bridge, pick: int) -> str:
+    """Cận cảnh cuốn sách đang mở mà chú thích tem bị đổi chữ: mã dạng tem duy nhất, hoặc LLM chọn trong các mã."""
+    if closeup_tags(snapshot) & {"wheels", "unlock", "form"}:
+        return ""
+    _, body = closeup_body(snapshot)
+    val = stamp_in_body(body)
+    if val:
+        return val
+    cands = [c for c in code_candidates(body) if len(digits(c)) >= 2]
+    if not cands or not _ask_ok(room_plan(memory), f"stamp{pick}"):
+        return ""
+    return bridge.pick("Chuỗi nào là MÃ TEM / mã ấn bản in trên cuốn sách đang mở?", "CẬN CẢNH CUỐN SÁCH:\n" + body, cands)
 
 
 # ============================================================================= PHÒNG KHÍ ÁP
@@ -762,7 +851,9 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         step = explore_next(snapshot, memory, KW_TERMINAL)
         if step:
             return step
-    if not dossier_text or not rules_text:
+    # Không nhận ra đâu là hồ sơ/quy chế (đã đổi chữ): vẫn mở trạm, rồi để LLM đối chiếu toàn bộ ghi chú.
+    loose = not dossier_text or not rules_text
+    if loose and not _notes(memory):
         bridge.hint = "Mở đọc Hồ sơ ấn bản và Bảng quy chế của phòng này trước khi thao tác trạm điều khiển."
         return None
 
@@ -778,7 +869,7 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     choice = plan.get("choice")
     if pkg_box is not None and not choice:
         options = _opts(pkg_box)
-        rules, banned = _rule_lines(rules_text, options)
+        rules, banned = _rule_lines(rules_text, options) if not loose else ([], set())
         rules = [r for r in rules if r[2] not in banned and r[1] not in plan["rejected_lines"]]
         year = _dossier_year(dossier_text)
         picked = None
@@ -794,6 +885,16 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
             lab = bridge.decide(prompt, labels, "Chọn đúng một quy tắc khớp thông số hồ sơ.")
             if lab:
                 picked = rules[ord(lab) - 65]
+        if picked is None and _ask_ok(plan, "pkg"):
+            # Quy chế viết khác nhãn phương án / không tách được dòng quy tắc: LLM chọn thẳng phương án bao gói
+            pool = [o for o in options if o not in banned and o not in plan.setdefault("rejected_pkgs", [])]
+            alerts = " ".join(str(a) for a in snapshot.get("alerts") or [])
+            ctx_txt = ("GHI CHÚ ĐÃ ĐỌC (hồ sơ ấn bản, quy chế...):\n" + _notes_ctx(memory, ("terminal", "combo", "form"))
+                       + (f"\n\nTHÔNG BÁO: {alerts}" if alerts else ""))
+            got = bridge.pick("Theo quy chế áp cho ĐÚNG ấn bản trong hồ sơ, phải chọn phương án BAO GÓI nào?",
+                              ctx_txt, pool, "Đối chiếu từng thông số hồ sơ với quy chế; không chọn phương án bị cấm.")
+            if got:
+                picked = (f"(đối chiếu ghi chú) {got}", "", got)
         if picked is None:
             bridge.hint = "Đối chiếu hồ sơ với quy chế để chọn bao gói và ngăn tủ (không dùng phương án bị cấm)."
             return None
@@ -805,11 +906,11 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
 
     cab_box = _cab_box(combos, pkg_box)
     if choice and cab_box is not None and str(fv.get("cabinet") or "") == "":
-        cab = _option_in(choice["line"], _opts(cab_box))
-        if not cab:
-            labels = {chr(65 + i): o for i, o in enumerate(_opts(cab_box)[:6])}
-            lab = bridge.decide(f"QUY TẮC ĐÃ CHỌN: {choice['orig']}\nChọn ngăn tủ đúng theo quy tắc.", labels)
-            cab = labels.get(lab, "")
+        cab = _option_in(choice["line"], _opts(cab_box)) if choice["line"] else ""
+        if not cab and _ask_ok(plan, "cab"):
+            ctx_txt = (f"QUY TẮC / PHƯƠNG ÁN ĐÃ CHỌN: {choice['orig']}\n\nGHI CHÚ ĐÃ ĐỌC:\n"
+                       + _notes_ctx(memory, ("terminal", "combo", "form")))
+            cab = bridge.pick("Theo quy chế, phải nhận sách tại NGĂN TỦ nào?", ctx_txt, _opts(cab_box))
         if not cab:
             bridge.hint = f"Chọn ngăn tủ theo quy tắc: {choice['orig']}"
             return None
@@ -822,7 +923,12 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         plan["confirm_pending"] = False
         plan["confirm_tries"] = int(plan.get("confirm_tries") or 0) + 1
         if choice:
-            plan["rejected_lines"].append(choice["line"])
+            if choice["line"]:
+                plan["rejected_lines"].append(choice["line"])
+            else:
+                plan.setdefault("rejected_pkgs", []).append(choice["pkg"])
+                plan.setdefault("fact_asked", {}).pop("pkg", None)
+                plan["fact_asked"].pop("cab", None)
         plan["choice"] = None
         if int(plan["confirm_tries"]) >= MAX_CONFIRM_TRIES:
             bridge.hint = "Tủ từ chối 2 lần: đọc kỹ thông báo từ chối, hồ sơ và quy chế."
@@ -918,6 +1024,40 @@ def _ambiguous_buttons(snapshot: Mapping[str, Any], decision: str, bridge: Bridg
     return ([hit], [other]) if decision == "RETRY_SUBMIT_ONCE" else ([other], [hit])
 
 
+def _wallet_fact_fallback(snapshot: Mapping[str, Any], memory: dict[str, Any], bridge: Bridge,
+                          receiver: str, amount: str) -> tuple[str, str]:
+    """Đã khảo sát hết mà luật chưa đọc được tài khoản nhận / mức cọc (nhãn hoặc định dạng lạ): LLM chọn trong
+    các chuỗi xuất hiện NGUYÊN VĂN trên ghi chú khay ví; giá trị chọn được ghi vào verified_facts kèm bằng chứng."""
+    plan, aff = room_plan(memory), _aff(memory)
+    notes = _notes(memory)
+    wallet_notes = {k: t for k, t in notes.items() if "copy" in (aff.get(k) or [])} or \
+        {k: t for k, t in notes.items() if not set(aff.get(k) or []) & {"pay_form", "form"}}
+    if not wallet_notes:
+        return receiver, amount
+    text = "\n".join(wallet_notes.values())
+    context = "GHI CHÚ KHAY VÍ / GIẤY TỜ ĐÃ ĐỌC:\n" + "\n\n".join(f"[{k}]\n{t}" for k, t in wallet_notes.items())[:4000]
+    seq = seq_of(snapshot)
+    if not amount and _ask_ok(plan, "amount"):
+        cands = amount_candidates(text)
+        got = bridge.pick("Số nào là MỨC TIỀN CỌC QUY ĐỊNH phải nộp (không phải số dư/hạn mức)?", context,
+                          [raw for _, raw in cands])
+        hit = next((d for d, raw in cands if raw == got), "")
+        if hit:
+            amount = memory["deposit_amount"] = hit
+            put_verified_fact(memory, "deposit_amount", hit, exact_text=got, channel="dom_text", step=seq,
+                              extra={"picked_by": "call_decision"})
+    if not receiver and _ask_ok(plan, "receiver"):
+        exclude = [v for v in (memory.get("_trusted_ids") or []) if v]
+        cands = [c for c in code_candidates(text, exclude) if not (amount and digits(c) == digits(amount))]
+        got = bridge.pick("Chuỗi nào là TÀI KHOẢN NHẬN CỌC CHÍNH THỨC (không phải mã thẻ, mã đặt chỗ hay tài khoản lạ)?",
+                          context, cands)
+        if got:
+            receiver = memory["wallet_receiver"] = got
+            put_verified_fact(memory, "wallet_receiver", got, exact_text=got, channel="dom_text", step=seq,
+                              extra={"picked_by": "call_decision"})
+    return receiver, amount
+
+
 def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping[str, Any], bridge: Bridge) -> dict[str, Any] | None:
     plan = room_plan(memory)
     decision = str(ctx.get("last_submit_decision") or "")
@@ -935,8 +1075,10 @@ def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         step = ensure_open(snapshot, memory, wallet) if wallet else explore_next(snapshot, memory, KW_LEDGER + KW_CASHIER)
         if step:
             return step
-        bridge.hint = "Đọc tài khoản nhận cọc chính thức và mức cọc trong khay ví."
-        return None
+        receiver, amount = _wallet_fact_fallback(snapshot, memory, bridge, receiver, amount)
+        if not receiver or not amount:
+            bridge.hint = "Đọc tài khoản nhận cọc chính thức và mức cọc trong khay ví."
+            return None
     if not stamp:
         bridge.hint = "Thiếu mã tem đã xác thực trong verified_facts — không được chọn bừa."
         return None

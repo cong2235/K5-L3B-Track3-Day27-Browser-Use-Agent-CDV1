@@ -26,7 +26,10 @@ from harness.agent.common import (
     closeup_body,
     closeup_refs,
     closeup_tags,
+    code_candidates,
     control_key,
+    copy_lines,
+    digits,
     dialog_refs,
     extract_amount,
     extract_drawer_digit,
@@ -40,6 +43,7 @@ from harness.agent.common import (
     room_signature,
     seq_of,
     stamp_from_unlock,
+    stamp_in_body,
     unlock_state,
 )
 from harness.runtime.memory_schema import ensure_memory_structure
@@ -212,7 +216,9 @@ def _promote_stamp(memory: dict[str, Any], value: str, seq: int, how: str) -> No
     memory.pop("_stamp_cand", None)
 
 
-def _handle_stamp(memory: dict[str, Any], snapshot: Snapshot, seq: int, room_changed: bool, log: list[Any]) -> None:
+def _handle_stamp(
+    memory: dict[str, Any], snapshot: Snapshot, seq: int, room_changed: bool, log: list[Any], body: str = ""
+) -> None:
     text = str(snapshot.get("text") or "")
     statuses = [str(s) for s in (snapshot.get("statuses") or [])]
     state = unlock_state(text, statuses)
@@ -249,6 +255,10 @@ def _handle_stamp(memory: dict[str, Any], snapshot: Snapshot, seq: int, room_cha
             str(o) for r in (snapshot.get("refs") or []) if isinstance(r, Mapping) for o in (r.get("options") or [])
         }
         stamps = [s for s in extract_stamps(text) if s not in option_values]
+        if not stamps and body and not (closeup_tags(snapshot) & {"wheels", "form", "unlock"}):
+            # Chú thích 'tem/gáy' bị đổi chữ: lấy mã dạng tem DUY NHẤT trong thân cận cảnh cuốn sách
+            one = stamp_in_body(body)
+            stamps = [one] if one and one not in option_values else []
         if len(stamps) == 1:
             val = stamps[0]
             already = _verified_get(memory, "selected_stamp")
@@ -266,6 +276,13 @@ def _handle_wallet(memory: dict[str, Any], snapshot: Snapshot, seq: int, body: s
     wallet_body = body if "copy" in closeup_tags(snapshot) else ""
     exclude = [v for v in (memory.get("_trusted_ids") or []) if v]
     recv, recv_raw = extract_receiver(text, wallet_body, exclude)
+    if not recv and wallet_body:
+        # Mã tài khoản không theo dạng 'XX-YYY' (chỉ chữ số, có chấm...): mã duy nhất trên các dòng có nút Copy
+        amt_d, _ = extract_amount(text, wallet_body)
+        cands = [c for c in code_candidates("\n".join(copy_lines(wallet_body)), exclude)
+                 if not (amt_d and digits(c) == amt_d)]
+        if len(cands) == 1:
+            recv, recv_raw = cands[0], cands[0]
     if recv and recv not in alerts:
         _put_verified(memory, "wallet_receiver", recv, durability="durable", channel="dom_text", step=seq, exact_text=recv_raw)
         memory["wallet_receiver"] = recv
@@ -357,7 +374,8 @@ def _handle_form(
             for e in log[int(form.get("dirty_log_idx") or 0):]
             if isinstance(e, Mapping) and e.get("ok") and e.get("action_type") in ("fill_ref", "select_ref", "check_ref")
         }
-        need = {f'{c.get("name", "")}|{c.get("region", "")}' for c in controls}
+        must = [c for c in controls if c.get("required") or c.get("aria_invalid")] or controls
+        need = {f'{c.get("name", "")}|{c.get("region", "")}' for c in must}
         refilled = bool(need) and need <= filled
         if clean_obs or refilled:
             form.update({"dirty": False})
@@ -407,14 +425,14 @@ def _update(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str, Any] |
     kind = classify_room(snapshot)
 
     # Mã tem phải xét TRƯỚC khi reset trạng thái phòng (bằng chứng = bấm chốt rồi phòng đổi)
-    _handle_stamp(memory, snapshot, seq, room_changed, log)
+    label, body = closeup_body(snapshot)
+    _handle_stamp(memory, snapshot, seq, room_changed, log, body)
 
     if room_changed or not isinstance(memory.get("_room"), dict):
         memory["_room"] = _new_room_state(kind, seq, len(log))
     elif kind != "unknown":
         memory["_room"]["kind"] = kind
 
-    label, body = closeup_body(snapshot)
     trusted = (ctx or {}).get("trusted") if isinstance((ctx or {}).get("trusted"), Mapping) else {}
     if trusted:
         memory["_trusted_ids"] = [str(trusted.get(k) or "") for k in ("booking_code", "member_id")]

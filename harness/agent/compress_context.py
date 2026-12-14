@@ -78,7 +78,9 @@ def _trim_text(prompt: str, limit: int) -> str:
     m = re.search(r"visible_text:\n(.*?)\n\ninteractive_refs:", prompt, re.S)
     if not m or len(m.group(1)) <= limit:
         return prompt
-    return prompt[: m.start(1)] + m.group(1)[:limit] + " …(đã cắt)" + prompt[m.end(1):]
+    body = m.group(1)
+    head = limit // 3  # cận cảnh/biểu mẫu vừa mở nằm CUỐI trang: giữ cả đầu lẫn đuôi
+    return prompt[: m.start(1)] + body[:head] + "\n…(đã cắt)…\n" + body[-(limit - head):] + prompt[m.end(1):]
 
 
 def compress_context(

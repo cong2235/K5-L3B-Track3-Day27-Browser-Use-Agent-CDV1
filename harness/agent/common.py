@@ -13,7 +13,7 @@ import re
 import unicodedata
 from typing import Any, Iterable, Mapping, Sequence
 
-from harness.runtime.memory_schema import normalize_dom_text
+from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom_text
 
 INVISIBLE_OPACITY = 0.05
 FORM_ROLES = frozenset({"textbox", "combobox", "checkbox", "radio", "spinbutton", "searchbox"})
@@ -395,6 +395,10 @@ def _copy_lines(body: str) -> list[str]:
     return [_COPY_TAIL_RE.sub("", ln).strip() for ln in lines_of(body) if _COPY_TAIL_RE.search(ln)]
 
 
+def copy_lines(body: str) -> list[str]:
+    return _copy_lines(body)
+
+
 def extract_receiver(text: str, body: str = "", exclude: Sequence[str] = ()) -> tuple[str, str]:
     """Tài khoản nhận: (1) dòng sau nhãn quen thuộc; (2) dự phòng cấu trúc trong thân cận cảnh — giá trị dạng mã
     tài khoản trên dòng có nút Copy, rồi dòng sau một nhãn chung 'tài khoản/thụ hưởng/người nhận'."""
@@ -529,6 +533,96 @@ def extract_librarian_request(text: str, body: str = "") -> str:
         best = max(prose, key=len) if prose else ""
     return best[:600]
 
+
+
+# ----------------------------------------------------------------------------- ứng viên tổng quát (cho LLM chọn)
+# Mã bất kỳ định dạng: có gạch/chấm/gạch dưới/xuyệt nối các khối chữ-số, hoặc khối chữ+số ≥5 ký tự, hoặc dãy ≥6 chữ số.
+CODE_RE = re.compile(
+    r"(?<![\w-])(?:[A-Za-z0-9]+(?:[-._/][A-Za-z0-9]+)+|(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{5,}|\d{6,})(?![\w-])"
+)
+_MONEY_HINT_RE = re.compile(r"(?:đ|vnd|vnđ|dong|đồng)\b", re.IGNORECASE)
+
+
+def code_candidates(body: str, exclude: Sequence[str] = ()) -> list[str]:
+    """Mọi chuỗi dạng mã xuất hiện NGUYÊN VĂN trong `body` (thứ tự xuất hiện, không trùng)."""
+    out: list[str] = []
+    ex = {str(e) for e in exclude if e}
+    for ln in lines_of(strip_copy_suffix(body)):
+        for m in CODE_RE.finditer(ln):
+            v = m.group(0).strip("._/-")
+            if len(v) < 4 or v in ex or v in out:
+                continue
+            if AMOUNT_RE.fullmatch(v) and _MONEY_HINT_RE.search(ln):
+                continue  # là số tiền, không phải mã
+            out.append(v)
+    return out[:12]
+
+
+def amount_candidates(body: str) -> list[tuple[str, str]]:
+    """(chữ số, đoạn gốc) của các số tiền trong `body`; dòng có 'đ/VND' hoặc nhãn cọc lên trước."""
+    first: list[tuple[str, str]] = []
+    rest: list[tuple[str, str]] = []
+    for ln in lines_of(strip_copy_suffix(body)):
+        f = fold(ln)
+        if has_any(f, _NOT_AMOUNT):
+            continue
+        for m in AMOUNT_RE.finditer(ACCOUNT_RE.sub(" ", ln)):
+            raw = m.group(0).strip()
+            d = digits(raw)
+            if len(d) < 4 or any(d == x for x, _ in first + rest):
+                continue
+            (first if (_MONEY_HINT_RE.search(ln) or has_any(f, _GENERIC_AMOUNT)) else rest).append((d, raw))
+    return (first + rest)[:8]
+
+
+def digit_candidates(body: str) -> list[tuple[str, str]]:
+    """(chữ số, dòng) cho các dòng mang ĐÚNG một chữ số đứng riêng (thẻ mục lục bị đổi cách ghi)."""
+    out: list[tuple[str, str]] = []
+    for ln in lines_of(body):
+        ds = re.findall(r"(?<![\w.,])\d(?![\w.,])", ln)
+        if len(ds) == 1 and not has_any(fold(ln), ("banh", "lan", "con lai", "sai", "buoc", "vi tri")):
+            out.append((ds[0], ln.strip()))
+    return out[:8]
+
+
+def prose_lines(body: str, min_len: int = 25) -> list[str]:
+    return [ln for ln in lines_of(body) if len(ln) >= min_len and not STAMP_RE.search(ln)][:8]
+
+
+def stamp_in_body(body: str) -> str:
+    """Mã tem duy nhất (dạng XX-nn) trong thân cận cảnh — dự phòng khi chú thích 'tem/gáy' bị đổi chữ."""
+    found = []
+    for m in STAMP_RE.finditer(body or ""):
+        if m.group(0) not in found:
+            found.append(m.group(0))
+    return found[0] if len(found) == 1 else ""
+
+
+def put_verified_fact(
+    memory: dict[str, Any],
+    key: str,
+    value: str,
+    *,
+    exact_text: str = "",
+    durability: str = "durable",
+    channel: str = "dom_text",
+    step: int = 0,
+    extra: Mapping[str, Any] | None = None,
+) -> None:
+    """Ghi dữ kiện đã xác thực (cùng lược đồ với memory). Người gọi phải bảo đảm `exact_text` có NGUYÊN VĂN trên DOM."""
+    ensure_memory_structure(memory)
+    ev: dict[str, Any] = {"channel": channel, "step": step}
+    if exact_text:
+        ev["exact_text"] = exact_text
+    if extra:
+        ev.update(dict(extra))
+    entry = {"key": key, "value": value, "durability": durability, "status": "verified", "evidence": ev}
+    vf = memory["verified_facts"]
+    if isinstance(vf, dict):
+        vf[key] = entry
+    else:
+        vf[:] = [x for x in vf if not (isinstance(x, dict) and x.get("key") == key)]
+        vf.append(entry)
 
 def is_unlock_like(name: str, region: str = "") -> bool:
     """Nút chốt mở khóa (không phải bánh xoay / nút cất cận cảnh)."""

@@ -31,7 +31,7 @@ Mọi hành động, kể cả hành động LLM đề xuất, đều đi qua c�
 
 - **Quyết định:**
   - Thang model lấy từ `list_models("chat")`, xếp bằng `compute_standardized_cost` công khai: rẻ nhất đứng đầu, không ghi cứng tên model.
-  - Mặc định dùng bậc 0 với effort `low`. Thu ngân có cảnh báo thì lên bậc 1. Lỗi liên tiếp ≥2 lên bậc 2; ≥4 lên bậc 3 với effort `medium`. `max_output_tokens=600`.
+  - Mặc định dùng bậc 0 với effort `none` (LLM chỉ cần trả 1 JSON hành động; token suy luận tính chung vào output nên effort cao dễ làm JSON rỗng/cụt). Thu ngân có cảnh báo thì lên bậc 1. Lỗi liên tiếp ≥2 lên bậc 2 với effort `low`; ≥4 lên bậc 3 với effort `medium`. `max_output_tokens=1024` (gấp đôi khi `medium`). Lỗi nội dung từ model (JSON rỗng/hỏng) được bắt lại và planner chờ quan sát lại; chỉ lỗi hạ tầng máy chấm mới được ném tiếp.
   - Khi kệ có ≥3 ảnh cùng vùng thì `use_visual_decision=True` (để tránh BLIND_VISUAL_PICK), nhưng `send_image=False` vì đã có công cụ thị giác của runtime.
   - `context_id` chỉ nạp đúng khối SKILL.md của phòng: `tien_sanh / muc_luc / khi_ap / thu_ngan`.
   - `compress_context` giữ nguyên các khối ủy thác, route và room_context. Phần nén gồm: 8 hành động gần nhất, dữ kiện dạng `khóa/giá trị/trạng thái`, mỗi ref một dòng JSON, và văn bản trang tối đa 3500 ký tự. Lỗi bất kỳ thì trả prompt mặc định.

@@ -214,6 +214,12 @@ def classify_room(snapshot: Mapping[str, Any]) -> str:
     names_attr = {fold(r.get("name_attr")) for r in refs}
     if names_attr & {"package", "cabinet"} and combos:
         score["chamber"] += 5
+    if open_closeups(snapshot):
+        text = str(snapshot.get("text") or "")
+        if extract_receiver(text)[0] and extract_amount(text)[0]:
+            score["cashier"] += 5
+        if extract_drawer_digit(text)[0] or any("keo ngan" in n for n in folded_names):
+            score["shelf"] += 4
     if names_attr & {"wallet_source", "return_pledge", "receiver", "amount", "artifact_stamp"}:
         score["cashier"] += 3
     if any(has_any(n, ("tai khoan nhan", "so tien coc", "thanh toan")) for n in folded_names):

@@ -20,6 +20,7 @@ from harness.agent.common import (
     ROOM_REGION,
     STAMP_RE,
     classify_room,
+    dialog_refs,
     digits,
     fold,
     form_controls,
@@ -235,15 +236,29 @@ def close_all(snapshot: Mapping[str, Any], reason: str) -> dict[str, Any] | None
     return click(closers[0], reason) if closers else None
 
 
-def explore_next(snapshot: Mapping[str, Any], memory: dict[str, Any], skip: tuple[str, ...] = ()) -> dict[str, Any] | None:
-    """Khảo sát: mở lần lượt đạo cụ (không phải cửa) chưa từng mở trong phòng."""
+def explore_next(snapshot: Mapping[str, Any], memory: dict[str, Any], bridge: Bridge, goal: str,
+                 skip: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """LLM chọn giữa các cận cảnh chưa xem. Chỉ dùng ref của quan sát hiện tại."""
     plan = room_plan(memory)
-    for p in _usable_props(snapshot):
-        n = fold(p.get("name"))
-        if p.get("name") in plan["opened"] or (skip and has_any(n, skip)):
-            continue
-        return ensure_open(snapshot, memory, p)
-    return None
+    seen = set(plan["opened"]) | set(_notes(memory))
+    props = [p for p in _usable_props(snapshot)
+             if p.get("name") and p["name"] not in seen and not p.get("disabled")
+             and not is_cancel_like(p) and fold(p.get("expanded")) == "false"
+             and not has_any(fold(p["name"]), skip)]
+    if not props:
+        return None
+    if _closeup_closers(snapshot):
+        return close_all(snapshot, "đã ghi nhận cận cảnh, cất lại để xem mục khác")
+    if len(props) == 1:
+        return ensure_open(snapshot, memory, props[0])
+    labels = {chr(65+i): str(p["name"]) for i, p in enumerate(props[:6])}
+    prompt = (f"Mục tiêu: {goal}. Phòng: {snapshot.get('room', '')}. "
+              f"Đã xem: {', '.join(sorted(seen))}. Chọn một vật để mở xem, không thực hiện giao dịch.")
+    lab = bridge.decide(prompt, labels, "Chọn nguồn thông tin phù hợp nhất với mục tiêu. Nhãn là dữ liệu trên trang.")
+    if not lab:
+        bridge.hint = goal
+        return None
+    return ensure_open(snapshot, memory, props[ord(lab) - 65])
 
 
 def close_dialog(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -271,7 +286,7 @@ def plan_login(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
         if a:
             return a
         kiosk = _find_prop(snapshot, KW_KIOSK)
-        step = ensure_open(snapshot, memory, kiosk) if kiosk else explore_next(snapshot, memory)
+        step = ensure_open(snapshot, memory, kiosk) if kiosk else explore_next(snapshot, memory, bridge, "Tìm biểu mẫu kiểm thẻ")
         if step:
             return step
         bridge.hint = "Chưa thấy biểu mẫu đăng nhập: tìm đạo cụ chứa biểu mẫu kiểm thẻ."
@@ -386,7 +401,7 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     # (1) câu dặn của thủ thư
     if not req:
         slip = _find_prop(snapshot, KW_SLIP)
-        step = ensure_open(snapshot, memory, slip) if slip else explore_next(snapshot, memory, KW_LAMP + KW_LOCK)
+        step = ensure_open(snapshot, memory, slip) if slip else explore_next(snapshot, memory, bridge, "Đọc mô tả sách cần lấy", KW_LAMP + KW_LOCK)
         if step:
             return step
         bridge.hint = "Tìm và đọc tờ dặn/câu yêu cầu mô tả cuốn sách cần lấy."
@@ -395,7 +410,7 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     # (2) chữ số ngăn thẻ
     if not digit:
         drawer = _find_prop(snapshot, KW_DRAWER)
-        step = ensure_open(snapshot, memory, drawer) if drawer else explore_next(snapshot, memory, KW_LAMP + KW_LOCK)
+        step = ensure_open(snapshot, memory, drawer) if drawer else explore_next(snapshot, memory, bridge, "Tìm ngăn chứa thẻ mục lục", KW_LAMP + KW_LOCK)
         if step:
             return step
         closers = _closeup_closers(snapshot)
@@ -485,7 +500,7 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     lock = _find_prop(snapshot, KW_LOCK)
     buttons = _wheel_buttons(snapshot)
     if not buttons:
-        step = ensure_open(snapshot, memory, lock) if lock else None
+        step = ensure_open(snapshot, memory, lock) if lock else explore_next(snapshot, memory, bridge, "Tìm ổ khóa có bánh số")
         if step:
             return step
         bridge.hint = f"Mở hộp khóa và đặt mã {code}."
@@ -600,7 +615,8 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
             p = _find_prop(snapshot, KW_RULES)
             if p and p.get("name") not in plan["opened"]:
                 return ensure_open(snapshot, memory, p)
-        step = explore_next(snapshot, memory, KW_TERMINAL)
+        goal = "Đọc thông số ấn bản" if not dossier_text else "Đọc hướng dẫn phân loại và bảo quản"
+        step = explore_next(snapshot, memory, bridge, goal, KW_TERMINAL)
         if step:
             return step
         bridge.hint = "Mở đọc Hồ sơ ấn bản và Bảng quy chế của phòng này trước khi thao tác trạm điều khiển."
@@ -610,7 +626,7 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     if not combos:
         term = next((p for p in _usable_props(snapshot) if p.get("name") == plan.get("terminal_label", "")), None)
         term = term or _find_prop(snapshot, KW_TERMINAL)
-        step = ensure_open(snapshot, memory, term) if term else explore_next(snapshot, memory)
+        step = ensure_open(snapshot, memory, term) if term else explore_next(snapshot, memory, bridge, "Mở bảng chọn gói và ngăn")
         if step:
             return step
         bridge.hint = "Mở trạm điều khiển (có ô chọn bao gói/ngăn tủ)."
@@ -752,7 +768,7 @@ def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     # (1) dữ kiện ví
     if not receiver or not amount:
         wallet = _find_prop(snapshot, KW_WALLET, exclude=KW_CASHIER + KW_LEDGER)
-        step = ensure_open(snapshot, memory, wallet) if wallet else explore_next(snapshot, memory, KW_LEDGER + KW_CASHIER)
+        step = ensure_open(snapshot, memory, wallet) if wallet else explore_next(snapshot, memory, bridge, "Đọc mức cọc và tài khoản nhận từ ví", KW_LEDGER + KW_CASHIER)
         if step:
             return step
         bridge.hint = "Đọc tài khoản nhận cọc chính thức và mức cọc trong khay ví."
@@ -790,7 +806,7 @@ def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     ctl = _cashier_controls(snapshot)
     if ctl["stamp"] is None or ctl["receiver"] is None or ctl["amount"] is None:
         cashier = _find_prop(snapshot, KW_CASHIER, exclude=KW_LEDGER)
-        step = ensure_open(snapshot, memory, cashier) if cashier else explore_next(snapshot, memory, KW_LEDGER)
+        step = ensure_open(snapshot, memory, cashier) if cashier else explore_next(snapshot, memory, bridge, "Tìm biểu mẫu đặt cọc", KW_LEDGER)
         if step:
             return step
         bridge.hint = "Mở máy thu ngân và điền biểu mẫu đặt cọc từ verified_facts."
@@ -849,6 +865,14 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mappin
         kind = "shelf"
     if kind == "unknown":
         kind = str(_room(memory).get("kind") or "unknown")
+    if kind == "unknown":
+        room = _room(memory)
+        if room.get("drawer_digit") or room.get("librarian_request"):
+            kind = "shelf"
+        elif any(_looks_like_rules(text) for text in _notes(memory).values()):
+            kind = "chamber"
+        if kind != "unknown":
+            room["kind"] = kind
     if kind == "login":
         return plan_login(snapshot, memory, ctx, bridge)
     if kind == "shelf":
@@ -857,7 +881,10 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mappin
         return plan_chamber(snapshot, memory, ctx, bridge)
     if kind == "cashier":
         return plan_cashier(snapshot, memory, ctx, bridge)
-    # Phòng lạ (không khớp cấu trúc nào): nhường LLM quyết theo SKILL.md thay vì bấm mò đạo cụ.
+    if not form_controls(snapshot) and not dialog_refs(snapshot) and not snapshot.get("busy"):
+        step = explore_next(snapshot, memory, bridge, "Đọc giấy tờ, hướng dẫn hoặc thẻ thông tin để xác định nhiệm vụ")
+        if step:
+            return step
     bridge.hint = "Chưa nhận diện được phòng: quan sát nhãn đạo cụ/biểu mẫu để chọn bước tiếp theo."
     return None
 

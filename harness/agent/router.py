@@ -25,7 +25,8 @@ CONTEXT_BY_ROOM = {
     "cashier": "thu_ngan",
 }
 SHELF_MIN_IMAGES = 3
-MAX_OUTPUT_TOKENS = 600
+# Gemini tính cả phần suy luận vào giới hạn đầu ra. Chừa đủ chỗ cho JSON hành động.
+MAX_OUTPUT_TOKENS = 4000
 _PROBE_USAGE = {"input_tokens": 3000, "output_tokens": 300}  # một bước điển hình, chỉ để XẾP HẠNG chi phí
 
 
@@ -58,6 +59,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Kiểm nhanh: python -m pytest -q tests/public -k Router
     """
     kind = classify_room(snapshot)
+    if kind == "unknown":
+        room = (ctx.get("memory") or {}).get("_room") or {}
+        kind = room.get("kind") or "unknown"
     visual = _is_visual_shelf(snapshot)
     if visual:
         kind = "shelf"
@@ -68,7 +72,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     ladder = _chat_ladder()
 
     level = 0
-    effort = "low"
+    effort = "none"
     reason = f"phòng {kind}: planner tất định, LLM chỉ khi mơ hồ -> model rẻ nhất"
     if upgrade or failures >= 2:
         level, effort = 2, "low"

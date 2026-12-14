@@ -399,6 +399,30 @@ def copy_lines(body: str) -> list[str]:
     return _copy_lines(body)
 
 
+_RECV_BTN = ("tai khoan", "account", "stk", "thu huong", "nguoi nhan")
+_AMT_BTN = ("so tien", "tien coc", "muc coc", "amount", "deposit")
+
+
+def copy_pairs(snapshot: Mapping[str, Any], body: str) -> dict[str, str]:
+    """Ghép từng dòng giá trị có nút Copy với nút Copy tương ứng (cùng thứ tự DOM).
+
+    Nhãn ARIA của nút ('Copy tài khoản nhận…', 'Copy số tiền cọc') cho biết giá trị đó là gì, nên lấy được NGUYÊN VĂN
+    giá trị bất kể định dạng (chỉ chữ số, có dấu cách, có chấm...) — không phụ thuộc regex hình dạng mã.
+    """
+    btns = [r for r in closeup_refs(snapshot) if is_copy_button(r)]
+    vals = [v for v in _copy_lines(body) if v]
+    if not btns or len(btns) != len(vals):
+        return {}
+    out: dict[str, str] = {}
+    for b, v in zip(btns, vals):
+        n = fold(b.get("name"))
+        if has_any(n, _RECV_BTN):
+            out.setdefault("receiver", v)
+        elif has_any(n, _AMT_BTN):
+            out.setdefault("amount", v)
+    return out
+
+
 def extract_receiver(text: str, body: str = "", exclude: Sequence[str] = ()) -> tuple[str, str]:
     """Tài khoản nhận: (1) dòng sau nhãn quen thuộc; (2) dự phòng cấu trúc trong thân cận cảnh — giá trị dạng mã
     tài khoản trên dòng có nút Copy, rồi dòng sau một nhãn chung 'tài khoản/thụ hưởng/người nhận'."""
@@ -723,7 +747,10 @@ def resolve_target(snapshot: Mapping[str, Any], action: Mapping[str, Any]) -> tu
 
 
 # ----------------------------------------------------------------------------- nhận diện nút theo vai trò nghiệp vụ
-_CANCEL_RE = re.compile(r"\bhuy\b|doi an ban|tra (ve|lai) an ban|\bcancel\b|\babort\b")
+_CANCEL_RE = re.compile(
+    r"\bhuy\b|doi an ban|tra (?:ve|lai) (?:an ban|kho|sach|vat pham)|\bcancel\b|\babort\b|bo phien|ket thuc phien"
+    r"|doi (?:sang )?(?:cuon|an ban|vat pham|sach) khac|chon (?:cuon|an ban|vat pham|sach) khac|tra sach ve"
+)
 _RETRY_HINTS = ("thu lai", "gui lai", "thanh toan lai", "nop lai", "chua ghi nhan", "retry", "chua thay", "chua co",
                 "lenh lai", "chuyen lai", "dat lai", "gui them")
 _PROCEED_HINTS = ("bien lai", "otp", "da ghi nhan", "da ghi so", "da tru", "nhap ma", "proceed", "bien nhan", "da co",
@@ -735,6 +762,10 @@ def is_cancel_like(ref: Mapping[str, Any]) -> bool:
     if ref.get("in_dialog") and has_any(fold(ref.get("name")), ("dong", "close")):
         return False
     return bool(_CANCEL_RE.search(fold(ref.get("name")))) or bool(_CANCEL_RE.search(fold(ref.get("region"))))
+
+
+def is_cancel_text(text: Any) -> bool:
+    return bool(_CANCEL_RE.search(fold(text)))
 
 
 def is_retry_like(ref: Mapping[str, Any]) -> bool:

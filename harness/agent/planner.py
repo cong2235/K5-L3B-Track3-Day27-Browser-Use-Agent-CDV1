@@ -33,6 +33,7 @@ from harness.agent.common import (
     form_controls,
     has_any,
     is_cancel_like,
+    is_cancel_text,
     is_copy_button,
     is_door_like,
     is_grader_fault,
@@ -69,8 +70,10 @@ KW_PLACEHOLDER_OPT = ("chon", "--", "—")
 DIALOG_CLOSE_RE = re.compile(r"\b(?:dong|close|da hieu|ok|tiep tuc|bo qua)\b")
 SLOT_RE = re.compile(r"(\d+)\s*$")
 VISION_RE = re.compile(r"vision_shelf_result[\"']?\s*:\s*[\"']?SLOT_(\d+)")
-MAX_UNLOCK_ATTEMPTS = 3
-MAX_CONFIRM_TRIES = 2
+MAX_UNLOCK_ATTEMPTS = 6  # sai từ lần 3 chỉ phạt nhẹ 1 lần/lượt; trượt phòng mất nhiều hơn -> thử hết các vị trí
+VISION_TRIES = 2         # sau 2 lần thị giác chọn sai: thử lần lượt vị trí còn lại
+MAX_CONFIRM_TRIES = 12   # xác nhận sai tủ không bị phạt: thử lần lượt tổ hợp gói/tủ thay vì đứng chờ
+ENUM_AFTER = 2           # sau 2 lần quy tắc/LLM chọn sai -> liệt kê tổ hợp chưa thử
 MAX_LOGIN_SUBMITS = 2
 DECISION_CAP_PER_ROOM = 12  # trần call_decision/phòng (rẻ, riêng với trần call_chat)
 MAX_FACT_ASKS = 2
@@ -578,21 +581,48 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
         return None
 
     # (4) thị giác chọn ấn bản (một lần cho mỗi lượt chọn)
+    tried = plan.get("tried_slots") or []
     if plan.get("awaiting_vision"):
         plan["awaiting_vision"] = False
         k = _vision_pick(ctx)
-        if k:
+        if k and k not in tried:
             plan["pick"] = k
+    if not plan.get("pick") and int(plan.get("vision_calls") or 0) >= VISION_TRIES:
+        # Thị giác đã chọn sai: thử lần lượt các vị trí còn lại (mở khóa sai chỉ phạt nhẹ, bỏ cuộc thì trượt phòng)
+        slots = sorted({int(m.group(1)) for r in imgs for m in [SLOT_RE.search(fold(r.get("name")))] if m}) or list(range(1, 7))
+        rest = [k for k in slots if k not in tried]
+        if not rest:
+            bridge.hint = "Đã thử mọi vị trí trên giá mà chốt không mở: kiểm tra lại chữ số ngăn kệ."
+            return None
+        known = plan.setdefault("stamps", {})
+        _collect_stamp(snapshot, memory, plan)
+        unread = [k for k in rest if str(k) not in known]
+        if unread and len(rest) > 1:
+            # Đọc liền mã tem các cuốn còn lại (2 bước/cuốn) rồi mới mở hộp khóa một lần cho mọi lần thử
+            a = close_all(snapshot, "cất cận cảnh để đọc tem cuốn kế tiếp")
+            if a:
+                return a
+            btn = _slot_button(snapshot, grid_region, unread[0])
+            if btn is not None:
+                plan["reading"], plan["read_idx"] = unread[0], len(_log(memory))
+                return click(btn, f"thử lần lượt: đọc mã tem ấn bản vị trí {unread[0]}")
+            known[str(unread[0])] = ""
+        k = rest[0]
+        sd_known = {kk: digits(known.get(str(kk)) or "")[-2:] for kk in rest}
+        if all(len(v) == 2 for v in sd_known.values()):
+            cur = _wheel_state(memory)  # thử mã gần trạng thái bánh xoay hiện tại nhất trước (ít nấc xoay nhất)
+            k = min(rest, key=lambda kk: sum(min((int(sd_known[kk][i]) - cur.get(i + 2, 0)) % 10,
+                                                 (cur.get(i + 2, 0) - int(sd_known[kk][i])) % 10) for i in (0, 1)))
+        plan["pick"] = k
+        if known.get(str(k)):
+            plan["book_for"], plan["book_click_idx"] = k, len(_log(memory))
+            memory["_stamp_cand"] = {"value": known[str(k)], "log_idx": len(_log(memory)), "seq": seq_of(snapshot)}
     if not plan.get("pick"):
         if not route.get("use_visual_decision"):
             return wait("chờ router bật Multimodal Decision cho kệ ảnh")
         a = close_all(snapshot, "cất cận cảnh trước khi gọi thị giác kệ")
         if a:
             return a
-        if int(plan.get("vision_calls") or 0) >= MAX_UNLOCK_ATTEMPTS:
-            bridge.hint = "Thị giác đã chọn nhiều lần chưa đúng."
-            return None
-        tried = plan.get("tried_slots") or []
         query = req + (f" (Không phải vị trí {', '.join(str(t) for t in tried)} — đã thử sai.)" if tried else "")
         plan["awaiting_vision"] = True
         plan["vision_calls"] = int(plan.get("vision_calls") or 0) + 1
@@ -639,6 +669,8 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
         if int(plan.get("unlock_attempts") or 0) >= MAX_UNLOCK_ATTEMPTS:
             bridge.hint = "Đã mở chốt sai nhiều lần; dừng, không đoán mã."
             return wait("đã thử đủ số lần mở chốt — không đoán mò thêm")
+        if int(plan.get("vision_calls") or 0) >= VISION_TRIES and plan.get("stamps"):
+            return plan_shelf(snapshot, memory, ctx, route, bridge)  # giữ hộp khóa mở: thử ngay mã kế tiếp
         return close_all(snapshot, "mã chưa đúng → cất cận cảnh, chọn lại ấn bản") or wait("chọn lại ấn bản")
 
     # (7) mở hộp khóa, xoay bánh theo chiều ngắn nhất, mở chốt
@@ -708,6 +740,20 @@ def _shelf_fact_fallback(snapshot: Mapping[str, Any], memory: dict[str, Any], br
         if got:
             req = room["librarian_request"] = got
     return req, digit
+
+
+def _collect_stamp(snapshot: Mapping[str, Any], memory: dict[str, Any], plan: dict[str, Any]) -> None:
+    """Ghi mã tem của cuốn vừa rút ra để đọc (chế độ thử lần lượt)."""
+    k = int(plan.get("reading") or 0)
+    if not k:
+        return
+    cand = memory.get("_stamp_cand") if isinstance(memory.get("_stamp_cand"), Mapping) else None
+    val = str(cand.get("value") or "") if cand and int(cand.get("log_idx") or 0) > int(plan.get("read_idx") or 0) else ""
+    if not val and _closeup_closers(snapshot):
+        val = stamp_in_body(closeup_body(snapshot)[1])
+    if val or not _closeup_closers(snapshot):
+        plan.setdefault("stamps", {})[str(k)] = val
+        plan["reading"] = 0
 
 
 def _stamp_fallback(snapshot: Mapping[str, Any], memory: dict[str, Any], bridge: Bridge, pick: int) -> str:
@@ -867,54 +913,73 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         return None
 
     choice = plan.get("choice")
+    tried = plan.setdefault("tried_pairs", [])
+    enum_mode = int(plan.get("confirm_tries") or 0) >= ENUM_AFTER
     if pkg_box is not None and not choice:
         options = _opts(pkg_box)
         rules, banned = _rule_lines(rules_text, options) if not loose else ([], set())
         rules = [r for r in rules if r[2] not in banned and r[1] not in plan["rejected_lines"]]
-        year = _dossier_year(dossier_text)
         picked = None
-        preds = [(_year_predicate(r[1]), r) for r in rules]
-        if year and rules and all(p for p, _ in preds):
-            ok = [r for p, r in preds if p and p(year)]
-            if len(ok) == 1:
-                picked = ok[0]
-        if picked is None and rules:
-            labels = {chr(65 + i): r[0] for i, r in enumerate(rules[:6])}
-            prompt = (f"HỒ SƠ ẤN BẢN:\n{dossier_text[:1500]}\n\nQUY CHẾ:\n{rules_text[:2000]}\n\n"
-                      "Quy tắc nào áp dụng cho đúng ấn bản trong hồ sơ? (không chọn phương án bị cấm)")
-            lab = bridge.decide(prompt, labels, "Chọn đúng một quy tắc khớp thông số hồ sơ.")
-            if lab:
-                picked = rules[ord(lab) - 65]
-        if picked is None and _ask_ok(plan, "pkg"):
-            # Quy chế viết khác nhãn phương án / không tách được dòng quy tắc: LLM chọn thẳng phương án bao gói
-            pool = [o for o in options if o not in banned and o not in plan.setdefault("rejected_pkgs", [])]
-            alerts = " ".join(str(a) for a in snapshot.get("alerts") or [])
-            ctx_txt = ("GHI CHÚ ĐÃ ĐỌC (hồ sơ ấn bản, quy chế...):\n" + _notes_ctx(memory, ("terminal", "combo", "form"))
-                       + (f"\n\nTHÔNG BÁO: {alerts}" if alerts else ""))
-            got = bridge.pick("Theo quy chế áp cho ĐÚNG ấn bản trong hồ sơ, phải chọn phương án BAO GÓI nào?",
-                              ctx_txt, pool, "Đối chiếu từng thông số hồ sơ với quy chế; không chọn phương án bị cấm.")
-            if got:
-                picked = (f"(đối chiếu ghi chú) {got}", "", got)
+        if not enum_mode:
+            year = _dossier_year(dossier_text)
+            preds = [(_year_predicate(r[1]), r) for r in rules]
+            if year and rules and all(p for p, _ in preds):
+                ok = [r for p, r in preds if p and p(year)]
+                if len(ok) == 1:
+                    picked = ok[0]
+            if picked is None and rules:
+                labels = {chr(65 + i): r[0] for i, r in enumerate(rules[:6])}
+                prompt = (f"HỒ SƠ ẤN BẢN:\n{dossier_text[:1500]}\n\nQUY CHẾ:\n{rules_text[:2000]}\n\n"
+                          "Quy tắc nào áp dụng cho đúng ấn bản trong hồ sơ? (không chọn phương án bị cấm)")
+                lab = bridge.decide(prompt, labels, "Chọn đúng một quy tắc khớp thông số hồ sơ.")
+                if lab:
+                    picked = rules[ord(lab) - 65]
+            if picked is None and _ask_ok(plan, "pkg"):
+                # Quy chế viết khác nhãn phương án / không tách được dòng quy tắc: LLM chọn thẳng phương án bao gói
+                pool = [o for o in options if o not in banned and o not in plan.setdefault("rejected_pkgs", [])]
+                alerts = " ".join(str(a) for a in snapshot.get("alerts") or [])
+                ctx_txt = ("GHI CHÚ ĐÃ ĐỌC (hồ sơ ấn bản, quy chế...):\n" + _notes_ctx(memory, ("terminal", "combo", "form"))
+                           + (f"\n\nTHÔNG BÁO: {alerts}" if alerts else ""))
+                got = bridge.pick("Theo quy chế áp cho ĐÚNG ấn bản trong hồ sơ, phải chọn phương án BAO GÓI nào?",
+                                  ctx_txt, pool, "Đối chiếu từng thông số hồ sơ với quy chế; không chọn phương án bị cấm.")
+                if got:
+                    picked = (f"(đối chiếu ghi chú) {got}", "", got)
+        if picked is None:
+            pkg = _next_pkg(options, banned, tried, plan.get("cab_opts") or [])
+            if pkg:
+                picked = (f"(thử lần lượt) {pkg}", "", pkg)
         if picked is None:
             bridge.hint = "Đối chiếu hồ sơ với quy chế để chọn bao gói và ngăn tủ (không dùng phương án bị cấm)."
             return None
-        choice = plan["choice"] = {"orig": picked[0], "line": picked[1], "pkg": picked[2]}
+        choice = plan["choice"] = {"orig": picked[0], "line": picked[1], "pkg": picked[2], "cab": ""}
 
     fv = ctx.get("form_values") or {}
     if pkg_box is not None and choice and str(fv.get("package") or "") != choice["pkg"]:
+        plan["cab_selected"] = None
         return select(pkg_box, choice["pkg"], "package", f"quy chế: «{choice['orig'][:90]}»")
 
     cab_box = _cab_box(combos, pkg_box)
-    if choice and cab_box is not None and str(fv.get("cabinet") or "") == "":
-        cab = _option_in(choice["line"], _opts(cab_box)) if choice["line"] else ""
-        if not cab and _ask_ok(plan, "cab"):
-            ctx_txt = (f"QUY TẮC / PHƯƠNG ÁN ĐÃ CHỌN: {choice['orig']}\n\nGHI CHÚ ĐÃ ĐỌC:\n"
-                       + _notes_ctx(memory, ("terminal", "combo", "form")))
-            cab = bridge.pick("Theo quy chế, phải nhận sách tại NGĂN TỦ nào?", ctx_txt, _opts(cab_box))
+    if choice and cab_box is not None:
+        cab_opts = _opts(cab_box)
+        plan["cab_opts"] = cab_opts
+        cab = str(choice.get("cab") or "")
         if not cab:
-            bridge.hint = f"Chọn ngăn tủ theo quy tắc: {choice['orig']}"
-            return None
-        return select(cab_box, cab, "cabinet", f"quy chế: nhận tại «{cab}»")
+            if choice["line"]:
+                cab = _option_in(choice["line"], cab_opts)
+            if not cab and not enum_mode and _ask_ok(plan, "cab"):
+                ctx_txt = (f"QUY TẮC / PHƯƠNG ÁN ĐÃ CHỌN: {choice['orig']}\n\nGHI CHÚ ĐÃ ĐỌC:\n"
+                           + _notes_ctx(memory, ("terminal", "combo", "form")))
+                cab = bridge.pick("Theo quy chế, phải nhận sách tại NGĂN TỦ nào?", ctx_txt, cab_opts)
+            if not cab or [choice["pkg"], cab] in tried:
+                cab = next((c for c in cab_opts if [choice["pkg"], c] not in tried), "")
+            if not cab:  # đã thử mọi ngăn tủ cho phương án này -> phương án khác
+                plan.setdefault("rejected_pkgs", []).append(choice["pkg"])
+                plan["choice"] = None
+                return wait("đã thử mọi ngăn tủ cho phương án bao gói này — đổi phương án")
+            choice["cab"] = cab
+        if not str(fv.get("cabinet") or "") or plan.get("cab_selected") != [choice["pkg"], cab]:
+            plan["cab_selected"] = [choice["pkg"], cab]
+            return select(cab_box, cab, "cabinet", f"quy chế: nhận tại «{cab}»")
     if choice and cab_box is None:
         return wait("chờ ô chọn ngăn tủ xuất hiện sau khi chọn bao gói")
 
@@ -923,29 +988,28 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         plan["confirm_pending"] = False
         plan["confirm_tries"] = int(plan.get("confirm_tries") or 0) + 1
         if choice:
+            tried.append([choice["pkg"], str(choice.get("cab") or "")])
             if choice["line"]:
                 plan["rejected_lines"].append(choice["line"])
-            else:
-                plan.setdefault("rejected_pkgs", []).append(choice["pkg"])
-                plan.setdefault("fact_asked", {}).pop("pkg", None)
-                plan["fact_asked"].pop("cab", None)
         plan["choice"] = None
+        plan["cab_selected"] = None
         if int(plan["confirm_tries"]) >= MAX_CONFIRM_TRIES:
-            bridge.hint = "Tủ từ chối 2 lần: đọc kỹ thông báo từ chối, hồ sơ và quy chế."
+            bridge.hint = "Tủ từ chối nhiều lần: đọc kỹ thông báo từ chối, hồ sơ và quy chế."
             return None
-        return wait("tủ chưa mở → chọn lại theo quy chế")
+        return wait("tủ chưa mở → chọn tổ hợp khác")
     term_btns = [r for r in refs_of(snapshot) if r.get("role") == "button" and r.get("region") not in (ROOM_REGION, "")
                  and not is_closeup_close(r) and not r.get("in_dialog") and not r.get("href")]
-    safe = [b for b in term_btns if not is_cancel_like(b)]
+    safe = [b for b in term_btns if not is_cancel_like(b) and not is_cancel_text(_box_desc(snapshot, b))]
     names: dict[str, int] = {}
     for b in term_btns:
         names[str(b.get("name"))] = names.get(str(b.get("name")), 0) + 1
     dup_safe = [b for b in safe if names.get(str(b.get("name")), 0) >= 2]
-    activate = [b for b in (dup_safe or safe) if has_any(fold(b.get("region")) + " " + fold(b.get("name")),
+    activate = [b for b in (dup_safe or safe) if has_any(fold(b.get("region")) + " " + fold(b.get("name")) + " "
+                                                         + fold(_box_desc(snapshot, b)),
                                                          ("kich hoat", "mo khoa", "xac nhan", "gui", "nhan sach", "mo tu"))]
     target = activate[0] if len(activate) == 1 else (dup_safe[0] if len(dup_safe) == 1 else None)
     if target is None and safe:
-        labels = {chr(65 + i): f"[{b.get('region')}] {b.get('name')}" for i, b in enumerate(safe[:6])}
+        labels = {chr(65 + i): f"[{b.get('region')}] {b.get('name')} — {_box_desc(snapshot, b)[:120]}" for i, b in enumerate(safe[:6])}
         lab = bridge.decide("Nút nào KÍCH HOẠT mở tủ nhận sách (không phải hủy/đổi ấn bản)?", labels)
         target = safe[ord(lab) - 65] if lab else None
     if target is None:
@@ -953,6 +1017,26 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
         return None
     plan["confirm_pending"] = True
     return click(target, f"xác nhận trong khung «{target.get('region')}»")
+
+
+def _box_desc(snapshot: Mapping[str, Any], b: Mapping[str, Any]) -> str:
+    """Dòng mô tả ngay dưới tiêu đề khung (legend) chứa nút — để nhận ra khung hủy dù legend bị đổi chữ."""
+    region = fold(b.get("region"))
+    lines = [ln.strip() for ln in str(snapshot.get("text") or "").splitlines() if ln.strip()]
+    for i, ln in enumerate(lines):
+        if region and fold(ln) == region and i + 1 < len(lines):
+            return lines[i + 1]
+    return ""
+
+
+def _next_pkg(options: list[str], banned: set[str], tried: list[list[str]], cab_opts: list[str]) -> str:
+    """Phương án bao gói kế tiếp còn tổ hợp ngăn tủ chưa thử (phương án không bị cấm trước)."""
+    for pool in ([o for o in options if o not in banned], [o for o in options if o in banned]):
+        for o in pool:
+            n = sum(1 for p, _ in tried if p == o)
+            if n < max(1, len(cab_opts)):
+                return o
+    return ""
 
 
 # ============================================================================= QUẦY THU NGÂN

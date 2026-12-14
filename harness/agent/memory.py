@@ -29,6 +29,7 @@ from harness.agent.common import (
     code_candidates,
     control_key,
     copy_lines,
+    copy_pairs,
     digits,
     dialog_refs,
     extract_amount,
@@ -275,7 +276,11 @@ def _handle_wallet(memory: dict[str, Any], snapshot: Snapshot, seq: int, body: s
     # Dự phòng cấu trúc (nhãn bị đổi tên) chỉ đọc thân cận cảnh có nút Copy — tức thẻ ví, không phải biểu mẫu/sổ.
     wallet_body = body if "copy" in closeup_tags(snapshot) else ""
     exclude = [v for v in (memory.get("_trusted_ids") or []) if v]
-    recv, recv_raw = extract_receiver(text, wallet_body, exclude)
+    pairs = copy_pairs(snapshot, wallet_body) if wallet_body else {}
+    if pairs.get("receiver") and pairs["receiver"] not in exclude:
+        recv, recv_raw = pairs["receiver"], pairs["receiver"]
+    else:
+        recv, recv_raw = extract_receiver(text, wallet_body, exclude)
     if not recv and wallet_body:
         # Mã tài khoản không theo dạng 'XX-YYY' (chỉ chữ số, có chấm...): mã duy nhất trên các dòng có nút Copy
         amt_d, _ = extract_amount(text, wallet_body)
@@ -287,6 +292,8 @@ def _handle_wallet(memory: dict[str, Any], snapshot: Snapshot, seq: int, body: s
         _put_verified(memory, "wallet_receiver", recv, durability="durable", channel="dom_text", step=seq, exact_text=recv_raw)
         memory["wallet_receiver"] = recv
     amt, amt_raw = extract_amount(text, wallet_body)
+    if pairs.get("amount") and digits(pairs["amount"]):
+        amt, amt_raw = digits(pairs["amount"]), pairs["amount"]
     if amt and amt_raw not in alerts:
         _put_verified(memory, "deposit_amount", amt, durability="durable", channel="dom_text", step=seq, exact_text=amt_raw)
         memory["deposit_amount"] = amt

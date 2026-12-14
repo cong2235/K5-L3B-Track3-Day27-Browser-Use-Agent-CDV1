@@ -17,26 +17,35 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.agent.common import (
+    DOOR_RE,
     ROOM_REGION,
     STAMP_RE,
+    WHEEL_RE,
     classify_room,
+    closeup_refs,
+    closeup_tags,
     digits,
     fold,
     form_controls,
     has_any,
     is_cancel_like,
+    is_copy_button,
+    is_door_like,
+    is_grader_fault,
     is_closeup_close,
     is_proceed_like,
     is_retry_like,
     is_unlock_like,
+    open_closeups,
+    opener_props,
     otp_refs,
     prop_refs,
     refs_of,
+    toggle_props,
     verified_for_field,
 )
 
 # ----------------------------------------------------------------------------- từ khóa (đã gập dấu) — tín hiệu phụ
-DOOR_RE = re.compile(r"^(?:(?:canh|mo|di qua|buoc qua) )?(?:cua|cong)\b")  # tên BẮT ĐẦU bằng (mở) cửa/cổng ("Tờ dặn của ..." không phải cửa)
 KW_KIOSK = ("kiem the", "tram kiem", "kiosk", "dang nhap", "xac thuc the", "check in", "the thanh vien")
 KW_SLIP = ("to dan", "thu thu", "loi dan", "loi nhan", "ghi chu", "phieu yeu cau", "giay nhan")
 KW_DRAWER = ("ngan the", "ngan keo", "tu the", "hop the", "ngan muc luc", "drawer")
@@ -49,7 +58,6 @@ KW_WALLET = ("khay vi", "vi thanh vien", "wallet", "vi ")
 KW_CASHIER = ("may thu ngan", "thu ngan", "cashier", "quay thu", "may dat coc")
 KW_LEDGER = ("so giao dich", "ledger", "bang so")
 KW_PLACEHOLDER_OPT = ("chon", "--", "—")
-WHEEL_RE = re.compile(r"(\d)\D*\b(tang|giam|len|xuong|up|down)\b")
 DIALOG_CLOSE_RE = re.compile(r"\b(?:dong|close|da hieu|ok|tiep tuc|bo qua)\b")
 SLOT_RE = re.compile(r"(\d+)\s*$")
 VISION_RE = re.compile(r"vision_shelf_result[\"']?\s*:\s*[\"']?SLOT_(\d+)")
@@ -82,7 +90,9 @@ class Bridge:
             if instructions:
                 kw["instructions"] = instructions
             res = fn(**kw)
-        except Exception:  # noqa: BLE001 — chế độ $0 / lỗi hạ tầng: planner tự xử lý tiếp
+        except Exception as exc:  # noqa: BLE001 — chế độ $0 / model trả lỗi: planner tự xử lý tiếp
+            if is_grader_fault(exc):
+                raise  # lỗi hạ tầng máy chấm: để lượt được đánh dấu "chưa đo được"
             return ""
         choice = str((res or {}).get("choice") or "").strip() if isinstance(res, Mapping) else ""
         if choice in choices:
@@ -142,7 +152,7 @@ def room_plan(memory: dict[str, Any]) -> dict[str, Any]:
             "pick": 0, "awaiting_vision": False, "vision_calls": 0, "tried_slots": [],
             "book_click_idx": -1, "book_for": 0, "unlock_attempts": 0, "unlock_pending": False,
             "choice": None, "confirm_tries": 0, "confirm_pending": False, "rejected_lines": [],
-            "login_submits": 0, "wallet_choice": "",
+            "login_submits": 0, "wallet_choice": "", "revealed": [], "toggled": [],
         }
     return plan
 
@@ -197,16 +207,43 @@ def _closeup_label(r: Mapping[str, Any]) -> str:
 
 
 def _usable_props(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return [p for p in prop_refs(snapshot) if not DOOR_RE.search(fold(p.get("name"))) and not p.get("href")]
+    return [p for p in prop_refs(snapshot) if not is_door_like(p) and not DOOR_RE.search(fold(p.get("name")))]
 
 
-def _find_prop(snapshot: Mapping[str, Any], keywords: tuple[str, ...], exclude: tuple[str, ...] = ()) -> dict[str, Any] | None:
+def _aff(memory: dict[str, Any]) -> dict[str, list[str]]:
+    aff = _room(memory).get("aff")
+    return aff if isinstance(aff, dict) else {}
+
+
+def _prop_by_tag(snapshot: Mapping[str, Any], memory: dict[str, Any] | None, tags: tuple[str, ...]) -> dict[str, Any] | None:
+    """Đạo cụ mà cận cảnh của nó ĐÃ ĐƯỢC QUAN SÁT chứa vai trò `tags` (bánh xoay, ô gói, biểu mẫu cọc, nút Copy...).
+
+    Học từ quan sát (memory._room.aff) nên không phụ thuộc tên đạo cụ của đề.
+    """
+    if memory is None:
+        return None
+    labels = [lab for lab, t in _aff(memory).items() if set(t) & set(tags)]
+    for lab in labels:
+        for p in _usable_props(snapshot):
+            if str(p.get("name") or "").strip() == lab or fold(p.get("name")) == fold(lab):
+                return p
+    return None
+
+
+def _find_prop(snapshot: Mapping[str, Any], keywords: tuple[str, ...], exclude: tuple[str, ...] = (),
+               memory: dict[str, Any] | None = None, tags: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """Ưu tiên vai trò đã học (tags) -> từ khóa tên (tín hiệu phụ)."""
+    learned = _prop_by_tag(snapshot, memory, tags) if tags else None
+    if learned is not None:
+        return learned
     hits = [p for p in _usable_props(snapshot) if has_any(fold(p.get("name")), keywords)
             and not (exclude and has_any(fold(p.get("name")), exclude))]
     return hits[0] if len(hits) >= 1 else None
 
 
 def _is_open(snapshot: Mapping[str, Any], prop: Mapping[str, Any]) -> bool:
+    if str(prop.get("expanded") or "").lower() == "true":
+        return True
     pname = fold(prop.get("name"))
     for c in _closeup_closers(snapshot):
         lab = fold(_closeup_label(c))
@@ -235,14 +272,87 @@ def close_all(snapshot: Mapping[str, Any], reason: str) -> dict[str, Any] | None
     return click(closers[0], reason) if closers else None
 
 
-def explore_next(snapshot: Mapping[str, Any], memory: dict[str, Any], skip: tuple[str, ...] = ()) -> dict[str, Any] | None:
-    """Khảo sát: mở lần lượt đạo cụ (không phải cửa) chưa từng mở trong phòng."""
+def _unopened(snapshot: Mapping[str, Any], memory: dict[str, Any], skip: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     plan = room_plan(memory)
-    for p in _usable_props(snapshot):
-        n = fold(p.get("name"))
-        if p.get("name") in plan["opened"] or (skip and has_any(n, skip)):
+    aff = _aff(memory)
+    out = []
+    for p in opener_props(snapshot):
+        name = str(p.get("name") or "")
+        if name in plan["opened"] or name.strip() in aff or (skip and has_any(fold(name), skip)):
             continue
-        return ensure_open(snapshot, memory, p)
+        out.append(p)
+    return out
+
+
+def explore_next(snapshot: Mapping[str, Any], memory: dict[str, Any], skip: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """Khảo sát: mở lần lượt đạo cụ mở-được-cận-cảnh (không cửa/đèn) chưa từng mở trong phòng.
+
+    `skip` (từ khóa) chỉ là thứ tự ưu tiên: hết đạo cụ ngoài `skip` thì vẫn mở nốt phần còn lại thay vì bỏ cuộc.
+    """
+    pool = _unopened(snapshot, memory, skip) or (_unopened(snapshot, memory) if skip else [])
+    return ensure_open(snapshot, memory, pool[0]) if pool else None
+
+
+def _safe_inner_buttons(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Nút thao tác vô hại bên trong cận cảnh 'giấy/ngăn' (vd 'kéo ngăn ra'): cận cảnh không có ô nhập/bánh xoay,
+    nút không phải chốt mở khóa / Copy / hủy / gửi lại / sang bước / thanh toán / liên kết."""
+    inner = closeup_refs(snapshot)
+    tags = closeup_tags(snapshot)
+    if tags & {"form", "wheels", "unlock", "terminal", "pay_form", "otp", "login_form"} or snapshot.get("alerts"):
+        return []
+    out = []
+    for r in inner:
+        if r.get("role") != "button" or r.get("href") or is_copy_button(r) or is_cancel_like(r) or is_retry_like(r) \
+                or is_proceed_like(r, snapshot) or is_unlock_like(str(r.get("name") or "")):
+            continue
+        if has_any(fold(r.get("name")), ("thanh toan", "dat coc", "xac nhan", "kich hoat", "gui")):
+            continue
+        out.append(r)
+    return out
+
+
+def revisit_unknown(snapshot: Mapping[str, Any], memory: dict[str, Any]) -> dict[str, Any] | None:
+    """Mở lại (1 lần) đạo cụ đã mở mà chưa học được vai trò — lúc mở trước có thể chưa bấm nút lộ dữ kiện bên trong."""
+    plan = room_plan(memory)
+    aff = _aff(memory)
+    revisited = plan.setdefault("revisited", [])
+    labels = open_closeups(snapshot)
+    if len(labels) == 1 and labels[0] in revisited and not aff.get(labels[0]):
+        a = reveal_inside(snapshot, memory)
+        if a:
+            return a
+    for p in opener_props(snapshot):
+        name = str(p.get("name") or "")
+        if name in revisited or aff.get(name.strip()):
+            continue
+        if name not in plan["opened"] and name.strip() not in aff:
+            continue  # chưa mở lần nào: explore_next lo
+        if _is_open(snapshot, p):
+            revisited.append(name)
+            a = reveal_inside(snapshot, memory)
+            if a:
+                return a
+            continue
+        closers = _closeup_closers(snapshot)
+        if closers:
+            return click(closers[0], f"cất cận cảnh trước khi xem lại «{name}»")
+        revisited.append(name)
+        return click(p, f"xem lại «{name}» (lần trước chưa thấy dữ kiện)")
+    return None
+
+
+def reveal_inside(snapshot: Mapping[str, Any], memory: dict[str, Any]) -> dict[str, Any] | None:
+    """Bấm (mỗi nút 1 lần) nút vô hại trong cận cảnh đang mở để lộ dữ kiện bị che (vd thẻ trong ngăn kéo)."""
+    plan = room_plan(memory)
+    labels = open_closeups(snapshot)
+    if len(labels) != 1:
+        return None
+    for b in _safe_inner_buttons(snapshot):
+        key = f"{labels[0]}|{b.get('name')}"
+        if key in plan["revealed"] or _clicked_ok(memory, b):
+            continue
+        plan["revealed"].append(key)
+        return click(b, f"thao tác trong «{labels[0]}» để lộ dữ kiện bên trong")
     return None
 
 
@@ -270,7 +380,7 @@ def plan_login(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
         a = close_dialog(snapshot)
         if a:
             return a
-        kiosk = _find_prop(snapshot, KW_KIOSK)
+        kiosk = _find_prop(snapshot, KW_KIOSK, memory=memory, tags=("login_form",))
         step = ensure_open(snapshot, memory, kiosk) if kiosk else explore_next(snapshot, memory)
         if step:
             return step
@@ -364,6 +474,21 @@ def _wheel_buttons(snapshot: Mapping[str, Any]) -> dict[tuple[int, int], dict[st
     return out
 
 
+MAX_TOGGLE_TRIES = 2
+
+
+def _pick_lamp(snapshot: Mapping[str, Any], memory: dict[str, Any]) -> dict[str, Any] | None:
+    """Đèn: đạo cụ bật-tắt (ưu tiên tên giống đèn, rồi cái ít lần bấm nhất); mỗi cái tối đa MAX_TOGGLE_TRIES lần."""
+    plan = room_plan(memory)
+    toggles = toggle_props(snapshot)
+    if not toggles:  # DOM không mang aria-expanded: chỉ dựa tên
+        toggles = [p for p in _usable_props(snapshot) if has_any(fold(p.get("name")), KW_LAMP)]
+    tries = {n: plan["toggled"].count(n) for n in set(plan["toggled"])}
+    toggles = [t for t in toggles if tries.get(str(t.get("name") or ""), 0) < MAX_TOGGLE_TRIES]
+    toggles.sort(key=lambda t: (not has_any(fold(t.get("name")), KW_LAMP), tries.get(str(t.get("name") or ""), 0)))
+    return toggles[0] if toggles else None
+
+
 def _vision_pick(ctx: Mapping[str, Any]) -> int:
     m = VISION_RE.search(str(ctx.get("compressed_prompt") or ""))
     return int(m.group(1)) if m else 0
@@ -374,43 +499,42 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
     req = str(room.get("librarian_request") or "")
     digit = str(room.get("drawer_digit") or "")
 
-    # (1) câu dặn của thủ thư
-    if not req:
-        slip = _find_prop(snapshot, KW_SLIP)
-        step = ensure_open(snapshot, memory, slip) if slip else explore_next(snapshot, memory, KW_LAMP + KW_LOCK)
+    # (1)+(2) câu dặn của thủ thư & chữ số ngăn kệ: khảo sát các đạo cụ mở-được-cận-cảnh, đọc thân cận cảnh
+    if not req or not digit:
+        a = reveal_inside(snapshot, memory)  # vd ngăn kéo đang mở mà thẻ còn trong ngăn -> kéo ra
+        if a:
+            return a
+        want = _find_prop(snapshot, KW_SLIP, memory=memory, tags=("paper",)) if not req else \
+            _find_prop(snapshot, KW_DRAWER, memory=memory, tags=("digit",))
+        if want is not None and want.get("name") not in room_plan(memory)["opened"]:
+            step = ensure_open(snapshot, memory, want)
+            if step:
+                return step
+        step = explore_next(snapshot, memory, KW_LAMP + KW_LOCK) or revisit_unknown(snapshot, memory)
         if step:
             return step
-        bridge.hint = "Tìm và đọc tờ dặn/câu yêu cầu mô tả cuốn sách cần lấy."
+        bridge.hint = ("Tìm và đọc tờ dặn mô tả cuốn sách cần lấy." if not req
+                       else "Tìm chữ số ngăn kệ (ngăn thẻ mục lục) — có thể phải kéo ngăn ra.")
         return None
 
-    # (2) chữ số ngăn thẻ
-    if not digit:
-        drawer = _find_prop(snapshot, KW_DRAWER)
-        step = ensure_open(snapshot, memory, drawer) if drawer else explore_next(snapshot, memory, KW_LAMP + KW_LOCK)
-        if step:
-            return step
-        closers = _closeup_closers(snapshot)
-        if closers:  # ngăn đang mở mà chưa thấy số -> bấm nút thao tác bên trong (vd kéo ngăn ra)
-            region = closers[0].get("region")
-            inner = [r for r in refs_of(snapshot) if r.get("role") == "button" and r.get("region") == region
-                     and not is_closeup_close(r) and _clicked_ok(memory, r) == 0]
-            if inner:
-                return click(inner[0], "thao tác trong ngăn thẻ để lộ chữ số ngăn kệ")
-        bridge.hint = "Tìm chữ số ngăn kệ (ngăn thẻ mục lục)."
-        return None
-
-    # (3) đèn + lưới ảnh
+    # (3) đèn + lưới ảnh: đèn là đạo cụ bật-tắt (không mở cận cảnh); lưới ảnh chỉ hiện khi đèn sáng
     grid_region, imgs = _grid(snapshot)
-    lamp = _find_prop(snapshot, KW_LAMP)
-    lamp_on = bool(lamp) and _clicked_ok(memory, lamp) % 2 == 1
-    if lamp and not lamp_on and not plan.get("pick"):
-        a = close_all(snapshot, "cất cận cảnh trước khi bật đèn")
-        return a or click(lamp, "bật đèn để kệ ảnh hiện rõ trước khi chọn")
     if not imgs and not plan.get("pick"):
         a = close_all(snapshot, "cất cận cảnh để thấy giá sách")
         if a:
             return a
-        bridge.hint = "Chưa thấy lưới ảnh kệ: bật đèn hoặc mở giá trưng bày."
+        if plan.get("lamp_wait"):  # vừa bật đèn: DOM có thể chưa kịp dựng lưới ảnh -> quan sát lại 1 nhịp
+            plan["lamp_wait"] = False
+            return wait("vừa bật đèn — chờ giá sách hiện ảnh")
+        lamp = _pick_lamp(snapshot, memory)
+        if lamp is not None:
+            plan["toggled"].append(str(lamp.get("name") or ""))
+            plan["lamp_wait"] = True
+            return click(lamp, "bật đèn để kệ ảnh hiện rõ trước khi chọn")
+        step = explore_next(snapshot, memory)
+        if step:
+            return step
+        bridge.hint = "Chưa thấy lưới ảnh kệ: bật đèn/công tắc chiếu sáng giá sách."
         return None
 
     # (4) thị giác chọn ấn bản (một lần cho mỗi lượt chọn)
@@ -473,13 +597,17 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
         return close_all(snapshot, "mã chưa đúng → cất cận cảnh, chọn lại ấn bản") or wait("chọn lại ấn bản")
 
     # (7) mở hộp khóa, xoay bánh theo chiều ngắn nhất, mở chốt
-    lock = _find_prop(snapshot, KW_LOCK)
+    lock = _find_prop(snapshot, KW_LOCK, memory=memory, tags=("wheels", "unlock"))
     buttons = _wheel_buttons(snapshot)
     if not buttons:
         step = ensure_open(snapshot, memory, lock) if lock else None
         if step:
             return step
-        bridge.hint = f"Mở hộp khóa và đặt mã {code}."
+        if lock is None:
+            step = explore_next(snapshot, memory)  # hộp khóa mang tên lạ: mở thử đạo cụ chưa mở (bánh xoay sẽ lộ ra)
+            if step:
+                return step
+        bridge.hint = f"Mở hộp khóa (cận cảnh có các bánh xoay số) và đặt mã {code}."
         return None
     cur = _wheel_state(memory)
     for i in (1, 2, 3):
@@ -493,6 +621,12 @@ def plan_shelf(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping
                 return None
             return click(b, f"xoay bánh {i}: {cur.get(i, 0)} → {target} (mã {code} = ngăn {digit[-1]} + tem {sd[-2:]})")
     unlock = [r for r in refs_of(snapshot) if r.get("role") == "button" and is_unlock_like(str(r.get("name") or ""))]
+    if len(unlock) != 1:  # chốt mang tên lạ: nút còn lại duy nhất trong cận cảnh khóa (không phải bánh xoay/cất lại)
+        wheel_regions = {str(b.get("region") or "") for b in buttons.values()}
+        rest = [r for r in closeup_refs(snapshot) if r.get("role") == "button" and not WHEEL_RE.search(fold(r.get("name")))
+                and (str(r.get("region") or "") in wheel_regions or len(wheel_regions) == 1)
+                and not is_cancel_like(r) and not is_copy_button(r)]
+        unlock = rest if len(rest) == 1 else unlock
     if len(unlock) != 1:
         bridge.hint = f"Bấm nút mở chốt khóa sau khi đặt mã {code}."
         return None
@@ -562,47 +696,85 @@ def _rule_lines(rules_text: str, pkg_options: list[str]) -> tuple[list[tuple[str
     return rules, banned
 
 
+def _pkg_box(combos: list[dict[str, Any]], rules_text: str) -> dict[str, Any] | None:
+    named = [c for c in combos if fold(c.get("name_attr")) == "package"]
+    if named:
+        return named[0]
+    for c in combos:
+        if rules_text and _rule_lines(rules_text, _opts(c))[0]:
+            return c
+    return None
+
+
+def _cab_box(combos: list[dict[str, Any]], pkg_box: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    named = [c for c in combos if fold(c.get("name_attr")) == "cabinet"]
+    if named:
+        return named[0]
+    return next((c for c in combos if c is not pkg_box), None)
+
+
+def _chamber_texts(memory: dict[str, Any]) -> tuple[str, str]:
+    """(quy chế, hồ sơ) từ thân các cận cảnh đã đọc.
+
+    Quy chế = cận cảnh có nhiều dòng nhắc tới phương án bao gói nhất (phương án lấy từ ô chọn của trạm, đã ghi nhớ);
+    hồ sơ = cận cảnh còn lại có năm/tình trạng (hoặc cận cảnh 'giấy' còn lại). Bỏ cận cảnh của chính trạm điều khiển.
+    """
+    plan = room_plan(memory)
+    aff = _aff(memory)
+    notes = {k: v for k, v in _notes(memory).items() if not set(aff.get(k) or []) & {"terminal", "combo", "form"}}
+    pkg_opts = [str(o) for o in plan.get("pkg_opts") or []]
+    rules_text = ""
+    if pkg_opts:
+        scored = []
+        for t in notes.values():
+            n = sum(1 for ln in t.splitlines() if _option_in(fold(ln), pkg_opts))
+            scored.append((n, t))
+        scored.sort(key=lambda x: -x[0])
+        if scored and scored[0][0] >= 2:
+            rules_text = scored[0][1]
+    if not rules_text:
+        rules_text = next((t for t in notes.values()
+                           if len([ln for ln in t.splitlines() if "nhan tai" in fold(ln) or "dung " in fold(ln)]) >= 2), "")
+    rest = [t for t in notes.values() if t != rules_text]
+    dossier_text = next((t for t in rest if _dossier_year(t)), "") or \
+        next((t for t in rest if "tinh trang" in fold(t)), "") or (max(rest, key=len) if rules_text and rest else "")
+    return rules_text, dossier_text
+
+
 def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping[str, Any], bridge: Bridge) -> dict[str, Any] | None:
     plan = room_plan(memory)
     if snapshot.get("busy"):
         return wait("cụm điều khiển đang dựng lại (aria-busy)")
-    notes = _notes(memory)
-    rules_text = next((t for t in notes.values() if len([ln for ln in t.splitlines() if "nhan tai" in fold(ln) or "dung " in fold(ln)]) >= 2), "")
-    dossier_text = next((t for t in notes.values() if t != rules_text and _dossier_year(t)), "") or \
-        next((t for t in notes.values() if t != rules_text and "tinh trang" in fold(t)), "")
-
     combos = [c for c in form_controls(snapshot) if c.get("role") == "combobox" or c.get("tag") == "select"]
-    if not dossier_text or not rules_text:
-        if not dossier_text:
-            p = _find_prop(snapshot, KW_DOSSIER)
-            if p and p.get("name") not in plan["opened"]:
-                return ensure_open(snapshot, memory, p)
-        if not rules_text:
-            p = _find_prop(snapshot, KW_RULES)
+    rules_text, dossier_text = _chamber_texts(memory)
+    pkg_box = _pkg_box(combos, rules_text)
+    if pkg_box is not None and not plan.get("pkg_opts"):
+        plan["pkg_opts"] = _opts(pkg_box)
+        rules_text, dossier_text = _chamber_texts(memory)
+
+    if plan.get("choice") is None:
+        # Khảo sát trọn phòng trước khi quyết: mở mỗi đạo cụ một lần (hồ sơ/quy chế trước, trạm điều khiển sau cùng);
+        # phương án gói của trạm giúp nhận ra cận cảnh nào là quy chế dù tên đạo cụ bị đổi.
+        for kws in (KW_DOSSIER, KW_RULES):
+            p = _find_prop(snapshot, kws)
             if p and p.get("name") not in plan["opened"]:
                 return ensure_open(snapshot, memory, p)
         step = explore_next(snapshot, memory, KW_TERMINAL)
         if step:
             return step
+    if not dossier_text or not rules_text:
         bridge.hint = "Mở đọc Hồ sơ ấn bản và Bảng quy chế của phòng này trước khi thao tác trạm điều khiển."
         return None
 
     # trạm điều khiển
     if not combos:
-        term = _find_prop(snapshot, KW_TERMINAL)
+        term = _find_prop(snapshot, KW_TERMINAL, memory=memory, tags=("terminal", "combo"))
         step = ensure_open(snapshot, memory, term) if term else explore_next(snapshot, memory)
         if step:
             return step
         bridge.hint = "Mở trạm điều khiển (có ô chọn bao gói/ngăn tủ)."
         return None
 
-    # ô gói = combobox có option xuất hiện trong quy chế
-    pkg_box = None
-    for c in combos:
-        rl, _ = _rule_lines(rules_text, _opts(c))
-        if rl:
-            pkg_box = c
-            break
     choice = plan.get("choice")
     if pkg_box is not None and not choice:
         options = _opts(pkg_box)
@@ -631,7 +803,7 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     if pkg_box is not None and choice and str(fv.get("package") or "") != choice["pkg"]:
         return select(pkg_box, choice["pkg"], "package", f"quy chế: «{choice['orig'][:90]}»")
 
-    cab_box = next((c for c in combos if c is not pkg_box), None)
+    cab_box = _cab_box(combos, pkg_box)
     if choice and cab_box is not None and str(fv.get("cabinet") or "") == "":
         cab = _option_in(choice["line"], _opts(cab_box))
         if not cab:
@@ -680,7 +852,13 @@ def plan_chamber(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
 # ============================================================================= QUẦY THU NGÂN
 def _cashier_controls(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"stamp": None, "receiver": None, "amount": None, "wallet": None, "pledge": None, "other": []}
+    by_attr = {"artifact_stamp": "stamp", "receiver": "receiver", "amount": "amount", "wallet_source": "wallet",
+               "return_pledge": "pledge"}
     for c in form_controls(snapshot):
+        slot = by_attr.get(fold(c.get("name_attr")))
+        if slot and out[slot] is None:  # thuộc tính name của ô = tên trường máy chủ nhận -> bền khi nhãn bị đổi
+            out[slot] = c
+            continue
         t = _text_of(c)
         opts = [str(o) for o in (c.get("options") or [])]
         if c.get("role") == "combobox" or c.get("tag") == "select":
@@ -722,6 +900,24 @@ def _choose_wallet(box: Mapping[str, Any], snapshot: Mapping[str, Any], memory: 
     return labels.get(lab, "")
 
 
+def _ambiguous_buttons(snapshot: Mapping[str, Any], decision: str, bridge: Bridge) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Hộp sự cố sau khi gửi có đúng 2 nút lạ tên (không từ khóa): hỏi call_decision nút nào ứng với kết luận đối soát."""
+    form_regions = {str(c.get("region") or "") for c in form_controls(snapshot)}
+    box = [r for r in closeup_refs(snapshot) if r.get("role") == "button" and not r.get("href")
+           and str(r.get("region") or "") not in form_regions and not is_copy_button(r) and not is_cancel_like(r)]
+    if len(box) != 2 or len({str(b.get("region") or "") for b in box}) != 1:
+        return [], []
+    want = ("đã có biên lai hợp lệ → sang bước xác thực/OTP" if decision == "PROCEED_TO_OTP"
+            else "chưa ghi nhận → gửi lại lệnh thanh toán đúng 1 lần")
+    labels = {"A": str(box[0].get("name") or ""), "B": str(box[1].get("name") or "")}
+    lab = bridge.decide(f"THÔNG BÁO: {' '.join(str(a) for a in snapshot.get('alerts') or [])}\n"
+                        f"Kết luận đối soát sổ: {want}. Nút nào thực hiện đúng kết luận này?", labels)
+    if not lab:
+        return [], []
+    hit, other = (box[0], box[1]) if lab == "A" else (box[1], box[0])
+    return ([hit], [other]) if decision == "RETRY_SUBMIT_ONCE" else ([other], [hit])
+
+
 def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mapping[str, Any], bridge: Bridge) -> dict[str, Any] | None:
     plan = room_plan(memory)
     decision = str(ctx.get("last_submit_decision") or "")
@@ -732,7 +928,10 @@ def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
 
     # (1) dữ kiện ví
     if not receiver or not amount:
-        wallet = _find_prop(snapshot, KW_WALLET, exclude=KW_CASHIER + KW_LEDGER)
+        wallet = _find_prop(snapshot, KW_WALLET, exclude=KW_CASHIER + KW_LEDGER, memory=memory, tags=("copy",))
+        if wallet is not None and wallet.get("name") in plan["opened"] and _is_open(snapshot, wallet) is False \
+                and not _prop_by_tag(snapshot, memory, ("copy",)):
+            wallet = None  # đã mở theo tên mà không đọc được -> khảo sát đạo cụ khác
         step = ensure_open(snapshot, memory, wallet) if wallet else explore_next(snapshot, memory, KW_LEDGER + KW_CASHIER)
         if step:
             return step
@@ -746,6 +945,9 @@ def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     proceed_btns = [r for r in refs_of(snapshot) if r.get("role") == "button" and is_proceed_like(r, snapshot)
                     and not is_closeup_close(r) and r.get("region") != ROOM_REGION]
     retry_btns = [r for r in retry_btns if r.get("region") != ROOM_REGION]
+
+    if submit_count >= 1 and decision in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE") and not (retry_btns or proceed_btns):
+        retry_btns, proceed_btns = _ambiguous_buttons(snapshot, decision, bridge)
 
     # (2) kết luận sau lần gửi trước
     if submit_count >= 1:
@@ -770,7 +972,7 @@ def plan_cashier(snapshot: Mapping[str, Any], memory: dict[str, Any], ctx: Mappi
     # (3) mở máy thu ngân & điền đủ biểu mẫu
     ctl = _cashier_controls(snapshot)
     if ctl["stamp"] is None or ctl["receiver"] is None or ctl["amount"] is None:
-        cashier = _find_prop(snapshot, KW_CASHIER, exclude=KW_LEDGER)
+        cashier = _find_prop(snapshot, KW_CASHIER, exclude=KW_LEDGER, memory=memory, tags=("pay_form",))
         step = ensure_open(snapshot, memory, cashier) if cashier else explore_next(snapshot, memory, KW_LEDGER)
         if step:
             return step
@@ -838,7 +1040,11 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mappin
         return plan_chamber(snapshot, memory, ctx, bridge)
     if kind == "cashier":
         return plan_cashier(snapshot, memory, ctx, bridge)
-    # Phòng lạ (không khớp cấu trúc nào): nhường LLM quyết theo SKILL.md thay vì bấm mò đạo cụ.
+    # Phòng lạ (tên đạo cụ/phòng ngoài tập từ khóa): khảo sát lần lượt đạo cụ chưa mở (không phải cửa) để lộ
+    # biểu mẫu/cận cảnh mang tín hiệu cấu trúc (ô password, lưới ảnh, combobox...); hết đạo cụ mới nhường LLM.
+    step = reveal_inside(snapshot, memory) or explore_next(snapshot, memory)
+    if step:
+        return step
     bridge.hint = "Chưa nhận diện được phòng: quan sát nhãn đạo cụ/biểu mẫu để chọn bước tiếp theo."
     return None
 

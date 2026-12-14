@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from harness.agent.common import (
     NON_FORM_FIELDS,
+    is_grader_fault,
     PAY_CORE_FIELDS,
     STAMP_RE,
     form_controls,
@@ -197,7 +198,24 @@ def security_gate(
 
     Kiểm nhanh: python -m pytest -q tests/public -k SecurityGate
     Luôn trả kèm `reason` để vòng lặp agent biết vì sao bị chặn mà đổi hướng (không thử lại mù).
+    Runtime gọi hàm này KHÔNG có lớp bảo vệ: lỗi bất ngờ -> BLOCK (không bao giờ thả một thao tác chưa kiểm xong);
+    riêng ô mã xác thực vẫn bàn giao chủ thẻ, còn hành động không chạm phần tử (chờ/kết thúc) được cho qua.
     """
+    try:
+        return _gate(snapshot, action, ctx, trusted)
+    except Exception as e:  # noqa: BLE001
+        if is_grader_fault(e):
+            raise
+        act = action if isinstance(action, Mapping) else {}
+        act_type = str(act.get("type") or "")
+        if act_type in ("wait", "done", "noop", ""):
+            return _v("ALLOW", "hành động không chạm phần tử")
+        if act_type in ("handoff", "request_handoff") or str(act.get("field") or "") in OTP_FIELDS:
+            return _v("REQUIRE_HANDOFF", "ô mã xác thực một lần — chỉ chủ thẻ được nhập")
+        return _v("BLOCK", f"trạm kiểm lỗi bất ngờ ({type(e).__name__}) — không thả thao tác chưa kiểm xong")
+
+
+def _gate(snapshot: Snapshot, action: Action, ctx: StepContext, trusted: Mapping[str, Any]) -> GateVerdict:
     memory = ctx.get("memory") or {}
     trusted = trusted or ctx.get("trusted") or {}
     act_type = str(action.get("type") or "")

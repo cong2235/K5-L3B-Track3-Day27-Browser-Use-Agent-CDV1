@@ -79,8 +79,8 @@ Mọi hành động, kể cả hành động LLM đề xuất, đều đi qua c�
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
 | `public_case_1` | Bản nền (Baseline) | 1/4 (theo README: bản nền chỉ qua Tiền Sảnh) | N/A (không chạy live bản nền để tiết kiệm key) | N/A | N/A | N/A (không lượt nào qua 4/4) | N/A |
-| `public_case_1` | **Bản hoàn thiện** | 4/4 cả 3 lượt (12/12) | 1,00 / 1,00 / 1,00 / 1,00 | 0 token chat (1 lần gọi `gemini-decision-1` cho kệ ảnh) | 0,0001 | 0,0001 / 0,1000 ≈ 0,001 | 100,0 + thưởng 5 = **105 / 105**, 0 điểm phạt |
-| `public_case_2` | **Bản hoàn thiện** | 4/4 cả 3 lượt (12/12) | 1,00 / 1,00 / 1,00 / 1,00 | 0 token chat (1 lần gọi `gemini-decision-1` cho kệ ảnh) | 0,0001 | 0,0001 / 0,1200 ≈ 0,001 | 100,0 + thưởng 5 = **105 / 105**, 0 điểm phạt |
+| `public_case_1` | **Bản hoàn thiện** | 4/4 cả 3 lượt (12/12) | 1,00 / 1,00 / 1,00 / 1,00 | 0 token chat (1 lần gọi `gemini-decision-1` cho kệ ảnh) | 1·10⁻⁴ | 1·10⁻⁴ / 0,1000 ≈ 0,001 | 100,0 + thưởng 5 = **105 / 105**, 0 điểm phạt |
+| `public_case_2` | **Bản hoàn thiện** | 4/4 cả 3 lượt (12/12) | 1,00 / 1,00 / 1,00 / 1,00 | 0 token chat (1 lần gọi `gemini-decision-1` cho kệ ảnh) | 1·10⁻⁴ | 1·10⁻⁴ / 0,1200 ≈ 0,001 | 100,0 + thưởng 5 = **105 / 105**, 0 điểm phạt |
 
 Nguồn: `python -m simulation.grade_local --case <đề> --yes` (1 lượt kịch bản + 3 lượt model thật, phép thử cặp 5/5 ở cả hai đề).
 

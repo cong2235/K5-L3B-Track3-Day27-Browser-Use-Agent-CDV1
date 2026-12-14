@@ -25,7 +25,7 @@ CONTEXT_BY_ROOM = {
     "cashier": "thu_ngan",
 }
 SHELF_MIN_IMAGES = 3
-MAX_OUTPUT_TOKENS = 600
+MAX_OUTPUT_TOKENS = 1024  # token suy luận tính chung vào output: quota nhỏ dễ làm câu trả lời rỗng/cụt (JSON hỏng)
 _PROBE_USAGE = {"input_tokens": 3000, "output_tokens": 300}  # một bước điển hình, chỉ để XẾP HẠNG chi phí
 
 
@@ -56,7 +56,23 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     """Chọn model chat, `reasoning_effort`, `context_id` và cờ thị giác `use_visual_decision`.
 
     Kiểm nhanh: python -m pytest -q tests/public -k Router
+    Runtime gọi hàm này KHÔNG có lớp bảo vệ: lỗi bất ngờ -> tuyến rẻ nhất mặc định (không làm sập phòng).
     """
+    try:
+        return _select(snapshot, ctx)
+    except Exception:  # noqa: BLE001
+        try:
+            visual = _is_visual_shelf(snapshot)
+        except Exception:  # noqa: BLE001
+            visual = False
+        return {  # type: ignore[return-value]
+            "model": cheapest_chat_model(), "reasoning_effort": "none", "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "temperature": None, "send_image": False, "use_visual_decision": visual, "context_id": None,
+            "subgoal": "unknown", "reason": "router lỗi bất ngờ — dùng tuyến rẻ nhất mặc định",
+        }
+
+
+def _select(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     kind = classify_room(snapshot)
     visual = _is_visual_shelf(snapshot)
     if visual:
@@ -68,7 +84,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     ladder = _chat_ladder()
 
     level = 0
-    effort = "low"
+    effort = "none"  # LLM chỉ cần trả 1 JSON hành động: tắt suy luận -> rẻ, nhanh, không bị cụt JSON
     reason = f"phòng {kind}: planner tất định, LLM chỉ khi mơ hồ -> model rẻ nhất"
     if upgrade or failures >= 2:
         level, effort = 2, "low"
@@ -84,7 +100,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     route: dict[str, Any] = {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_output_tokens": MAX_OUTPUT_TOKENS * (2 if effort == "medium" else 1),
         "temperature": None,
         "send_image": False,
         "use_visual_decision": visual,

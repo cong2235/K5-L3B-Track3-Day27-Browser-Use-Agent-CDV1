@@ -16,7 +16,7 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
-from harness.agent.common import is_otp_ref, is_visible, resolve_target
+from harness.agent.common import is_grader_fault, is_otp_ref, is_visible, resolve_target
 from harness.agent.planner import VAULT, Bridge, infer_field, plan_step, room_plan
 from harness.runtime.types import Snapshot, StepContext
 
@@ -108,15 +108,22 @@ def _call_llm(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext,
         sys_p += ("\n\n<planner_hint>\nBộ lập kế hoạch tất định chưa tự quyết được bước này. Gợi ý: " + hint +
                   "\nChỉ trả về ĐÚNG 1 hành động JSON hợp lệ, có `field` khi điền/chọn/thanh toán.\n</planner_hint>")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = chat(
-        system_prompt=sys_p,
-        user_text=str(ctx.get("compressed_prompt") or ""),
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
+    try:
+        resp = chat(
+            system_prompt=sys_p,
+            user_text=str(ctx.get("compressed_prompt") or ""),
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=send_img,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # Lỗi hạ tầng máy chấm -> ném tiếp để lượt được đánh dấu "chưa đo được" và chạy bù.
+        # Lỗi còn lại (model trả JSON rỗng/hỏng, hết trần gọi...) KHÔNG được làm sập phòng: quan sát lại, planner tự xử lý.
+        if is_grader_fault(exc):
+            raise
+        return {"type": "wait", "reason": f"LLM lỗi ({type(exc).__name__}) — bỏ qua lời gọi, quan sát lại"}
     if not isinstance(resp, Mapping):
         return None
     parsed = resp.get("parsed")

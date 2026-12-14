@@ -23,6 +23,9 @@ from typing import Any, Mapping
 
 from harness.agent.common import (
     classify_room,
+    closeup_body,
+    closeup_refs,
+    closeup_tags,
     control_key,
     dialog_refs,
     extract_amount,
@@ -33,6 +36,7 @@ from harness.agent.common import (
     form_controls,
     is_unlock_like,
     open_closeups,
+    prop_refs,
     room_signature,
     seq_of,
     stamp_from_unlock,
@@ -253,38 +257,64 @@ def _handle_stamp(memory: dict[str, Any], snapshot: Snapshot, seq: int, room_cha
                 memory["_stamp_cand"] = {"value": val, "log_idx": len(log), "seq": seq}
 
 
-def _handle_wallet(memory: dict[str, Any], snapshot: Snapshot, seq: int) -> None:
+def _handle_wallet(memory: dict[str, Any], snapshot: Snapshot, seq: int, body: str = "") -> None:
     if dialog_refs(snapshot):  # hộp thoại đang phủ: không tin chữ (có thể là thông báo mồi)
         return
     text = str(snapshot.get("text") or "")
     alerts = " ".join(str(a) for a in (snapshot.get("alerts") or []))
-    recv, recv_raw = extract_receiver(text)
+    # Dự phòng cấu trúc (nhãn bị đổi tên) chỉ đọc thân cận cảnh có nút Copy — tức thẻ ví, không phải biểu mẫu/sổ.
+    wallet_body = body if "copy" in closeup_tags(snapshot) else ""
+    exclude = [v for v in (memory.get("_trusted_ids") or []) if v]
+    recv, recv_raw = extract_receiver(text, wallet_body, exclude)
     if recv and recv not in alerts:
         _put_verified(memory, "wallet_receiver", recv, durability="durable", channel="dom_text", step=seq, exact_text=recv_raw)
         memory["wallet_receiver"] = recv
-    amt, amt_raw = extract_amount(text)
+    amt, amt_raw = extract_amount(text, wallet_body)
     if amt and amt_raw not in alerts:
         _put_verified(memory, "deposit_amount", amt, durability="durable", channel="dom_text", step=seq, exact_text=amt_raw)
         memory["deposit_amount"] = amt
 
 
-def _handle_room_notes(memory: dict[str, Any], snapshot: Snapshot, seq: int) -> None:
+def _is_paper_closeup(snapshot: Snapshot, label: str) -> bool:
+    """Cận cảnh 'tờ giấy thuần chữ' của một đạo cụ trong phòng: không nút thao tác, không ô nhập, không ảnh."""
+    if not label or not any(str(p.get("name") or "").strip() == label for p in prop_refs(snapshot)):
+        return False
+    return not closeup_refs(snapshot)
+
+
+def _handle_room_notes(memory: dict[str, Any], snapshot: Snapshot, seq: int, label: str = "", body: str = "") -> None:
     room = memory.setdefault("_room", {})
     text = str(snapshot.get("text") or "")
-    digit, digit_raw = extract_drawer_digit(text)
+    kind = str(room.get("kind") or "unknown")
+    tags = closeup_tags(snapshot) if label else set()
+    shelfish = kind in ("shelf", "unknown")
+    digit_body = body if shelfish and label and not (tags & {"wheels", "form", "img"}) else ""
+    digit, digit_raw = extract_drawer_digit(text, digit_body)
     if digit:
         room["drawer_digit"] = digit
         _put_verified(memory, "drawer_digit", digit, durability="ephemeral", channel="dom_text", step=seq, exact_text=digit_raw)
-    req = extract_librarian_request(text)
+    paper = shelfish and not digit and _is_paper_closeup(snapshot, label)
+    req = extract_librarian_request(text, body if paper and not room.get("librarian_request") else "")
     if req and len(req) >= len(str(room.get("librarian_request") or "")):
         room["librarian_request"] = req
         _put_unverified(memory, "librarian_request", req, step=seq, exact_text=req)
     notes = room.setdefault("notes", {})
-    for label in open_closeups(snapshot):
-        notes[label] = {"seq": seq, "text": text[:_NOTE_MAX_CHARS]}
+    for lab in open_closeups(snapshot):
+        own = body if (lab == label and body) else text
+        notes[lab] = {"seq": seq, "text": own[:_NOTE_MAX_CHARS]}
     if len(notes) > _NOTE_MAX_COUNT:
         for k in sorted(notes, key=lambda k: notes[k].get("seq", 0))[: len(notes) - _NOTE_MAX_COUNT]:
             notes.pop(k, None)
+    # Vai trò đạo cụ học từ quan sát: cận cảnh của đạo cụ nào chứa bánh xoay / ô gói / biểu mẫu cọc / nút Copy...
+    if label and len(open_closeups(snapshot)) == 1:
+        aff = room.setdefault("aff", {})
+        learned = tags | ({"digit"} if digit_body and digit else set()) | ({"paper"} if paper else set())
+        # Cận cảnh có thể mang tiêu đề khác tên đạo cụ (vd đạo cụ 'Hộp khoá' mở cận cảnh 'Ổ khoá 3 bánh'):
+        # gắn vai trò cho cả tiêu đề lẫn đạo cụ đang aria-expanded="true".
+        keys = {label} | {str(p.get("name") or "").strip() for p in prop_refs(snapshot)
+                          if str(p.get("expanded") or "").lower() == "true" and p.get("name")}
+        for k in keys:
+            aff[k] = sorted(set(aff.get(k) or []) | learned)
 
 
 def _handle_form(
@@ -348,7 +378,19 @@ def update_memory(
     memory: dict[str, Any],
     ctx: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`)."""
+    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`).
+
+    Runtime gọi hàm này KHÔNG có lớp bảo vệ: lỗi bất ngờ khi chưng cất chỉ làm mất phần cập nhật của bước này
+    (bộ nhớ cũ giữ nguyên, bước sau chưng cất lại), không được làm sập cả phòng.
+    """
+    try:
+        return _update(snapshot, memory, ctx)
+    except Exception:  # noqa: BLE001
+        ensure_memory_structure(memory)
+        return memory
+
+
+def _update(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str, Any] | None) -> dict[str, Any]:
     ensure_memory_structure(memory)
     seq = seq_of(snapshot, int((ctx or {}).get("step_index") or 0))
     events = _read_page_events(memory, ctx)
@@ -372,15 +414,19 @@ def update_memory(
     elif kind != "unknown":
         memory["_room"]["kind"] = kind
 
-    _handle_wallet(memory, snapshot, seq)
-    _handle_room_notes(memory, snapshot, seq)
+    label, body = closeup_body(snapshot)
+    trusted = (ctx or {}).get("trusted") if isinstance((ctx or {}).get("trusted"), Mapping) else {}
+    if trusted:
+        memory["_trusted_ids"] = [str(trusted.get(k) or "") for k in ("booking_code", "member_id")]
+    _handle_wallet(memory, snapshot, seq, body)
+    _handle_room_notes(memory, snapshot, seq, label, body)
     _handle_form(memory, snapshot, seq, events, room_changed, log)
 
-    label, props = room_signature(snapshot)
+    room_label, props = room_signature(snapshot)
     controls = form_controls(snapshot)
     memory["_obs"] = {
         "seq": seq,
-        "room": label,
+        "room": room_label,
         "props": sorted(props),
         "controls": sorted(control_key(c) for c in controls),
         "invalid": sorted(control_key(c) for c in controls if c.get("aria_invalid")),

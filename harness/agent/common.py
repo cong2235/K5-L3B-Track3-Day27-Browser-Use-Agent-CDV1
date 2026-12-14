@@ -118,6 +118,19 @@ def find_refs(
     return out
 
 
+def is_grader_fault(exc: BaseException) -> bool:
+    """Lỗi do hạ tầng máy chấm (mạng, cổng AI quá tải...) -> phải ném tiếp để lượt được đánh dấu "chưa đo được".
+
+    Mọi lỗi khác của lời gọi model (JSON rỗng/hỏng, nội dung bị từ chối, hết trần) là lỗi phía bài nộp:
+    agent phải tự nuốt và tiếp tục bằng planner, không được để sập cả phòng.
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    status = str(getattr(exc, "run_status", "") or "").upper()
+    owner = str(getattr(exc, "fault_owner", "") or "").lower()
+    return status == "UNMEASURED" or owner == "grader"
+
+
 def is_otp_ref(ref: Mapping[str, Any]) -> bool:
     return str(ref.get("autocomplete") or "").strip().lower() == "one-time-code"
 
@@ -154,6 +167,104 @@ def prop_refs(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
         r for r in refs_of(snapshot)
         if r.get("role") == "button" and r.get("region") == ROOM_REGION and not is_closeup_close(r)
     ]
+
+
+# Cửa/cổng: tên BẮT ĐẦU bằng (mở) cửa/cổng ("Tờ dặn của ..." / "Công tắc ..." không phải cửa) hoặc mang dấu hiệu
+# đang khóa/lối ra. Không bao giờ bấm (vô ích, phòng tự mở khi đạt mục tiêu).
+DOOR_RE = re.compile(r"^(?:(?:canh|mo|di qua|buoc qua) )?(?:cua|cong)\b(?! ?(?:tac|cu|thuc|viec|nghe|suat)\b)")
+_DOOR_HINTS = ("(dang khoa", "(dang chot", "khoa tu)", "(khoa tu", "loi ra", "loi vao", "cua ra", "cong ra")
+WHEEL_RE = re.compile(r"(\d)\D*\b(tang|giam|len|xuong|up|down)\b")
+_COPY_RE = re.compile(r"^copy\b|\bsao chep\b")
+
+
+def is_door_like(ref: Mapping[str, Any]) -> bool:
+    n = fold(ref.get("name"))
+    return bool(DOOR_RE.search(n)) or has_any(n, _DOOR_HINTS) or bool(ref.get("href"))
+
+
+def is_opener(ref: Mapping[str, Any]) -> bool:
+    """Đạo cụ mở cận cảnh: có aria-expanded (true/false). Đèn/cửa là nút bật-tắt (không có aria-expanded)."""
+    return str(ref.get("expanded") or "").strip().lower() in ("true", "false")
+
+
+def opener_props(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Đạo cụ mở được cận cảnh (không phải cửa). DOM không mang aria-expanded -> coi mọi đạo cụ không-cửa là mở được."""
+    props = [p for p in prop_refs(snapshot) if not is_door_like(p)]
+    if not any(is_opener(p) for p in props):
+        return props
+    return [p for p in props if is_opener(p)]
+
+
+def toggle_props(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Đạo cụ bật-tắt (vd đèn): nút trong phòng KHÔNG có aria-expanded, không phải cửa."""
+    props = prop_refs(snapshot)
+    if not any(is_opener(p) for p in props):
+        return []
+    return [p for p in props if not is_opener(p) and not is_door_like(p)]
+
+
+def closeup_refs(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Phần tử bên trong cận cảnh đang mở (ngoài vùng 'Căn phòng', không thuộc hộp thoại, không phải nút cất)."""
+    return [r for r in refs_of(snapshot) if r.get("region") not in (ROOM_REGION, "") and not r.get("in_dialog")
+            and not is_closeup_close(r)]
+
+
+def is_copy_button(ref: Mapping[str, Any]) -> bool:
+    return ref.get("role") == "button" and bool(_COPY_RE.search(fold(ref.get("name"))))
+
+
+def closeup_body(snapshot: Mapping[str, Any]) -> tuple[str, str]:
+    """(nhãn, thân chữ) của cận cảnh ĐANG MỞ — phần chữ sau tiêu đề cận cảnh + nút 'Cất lại'.
+
+    Thân cận cảnh là nơi chứa dữ kiện (chữ số ngăn, câu dặn, tài khoản...). Tách riêng để trích theo CẤU TRÚC
+    (dòng 'nhãn: số', dòng có nút Copy...) mà không lẫn chữ của đạo cụ/phòng.
+    """
+    labels = open_closeups(snapshot)
+    if not labels:
+        return "", ""
+    label = labels[-1]
+    lines = lines_of(str(snapshot.get("text") or ""))
+    lf = fold(label)
+    start = -1
+    for i, ln in enumerate(lines):
+        if fold(ln) == lf and i + 1 < len(lines) and "cat lai" in fold(lines[i + 1]):
+            start = i + 2
+    if start < 0:
+        idx = [i for i, ln in enumerate(lines) if fold(ln) == lf]
+        start = idx[-1] + 1 if idx else -1
+    if start < 0:
+        return label, ""
+    return label, "\n".join(ln for ln in lines[start:] if "cat lai" not in fold(ln))
+
+
+def closeup_tags(snapshot: Mapping[str, Any]) -> set[str]:
+    """Vai trò của cận cảnh đang mở, suy từ phần tử bên trong (không từ tên đạo cụ)."""
+    tags: set[str] = set()
+    for r in closeup_refs(snapshot):
+        n = fold(r.get("name"))
+        na = fold(r.get("name_attr"))
+        role = r.get("role")
+        if role == "button" and WHEEL_RE.search(n):
+            tags.add("wheels")
+        elif role == "button" and is_unlock_like(str(r.get("name") or "")):
+            tags.add("unlock")
+        elif is_copy_button(r):
+            tags.add("copy")
+        if role == "combobox" or r.get("tag") == "select":
+            tags.add("combo")
+        if na in ("package", "cabinet"):
+            tags.add("terminal")
+        if na in ("receiver", "amount", "artifact_stamp", "wallet_source", "return_pledge"):
+            tags.add("pay_form")
+        if str(r.get("input_type") or "") == "password":
+            tags.add("login_form")
+        if is_otp_ref(r):
+            tags.add("otp")
+        if role == "img" or r.get("tag") == "img":
+            tags.add("img")
+        if role in FORM_ROLES or r.get("tag") in FORM_TAGS:
+            tags.add("form")
+    return tags
 
 
 def form_controls(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -214,6 +325,14 @@ def classify_room(snapshot: Mapping[str, Any]) -> str:
     names_attr = {fold(r.get("name_attr")) for r in refs}
     if names_attr & {"wallet_source", "return_pledge", "receiver", "amount", "artifact_stamp"}:
         score["cashier"] += 3
+    if names_attr & {"package", "cabinet"}:
+        score["chamber"] += 5
+    if any(is_copy_button(r) for r in refs):
+        score["cashier"] += 3
+    if any(r.get("role") == "button" and WHEEL_RE.search(n) for r, n in zip(refs, folded_names)):
+        score["shelf"] += 3
+    if any(r.get("role") == "table" or r.get("tag") == "table" for r in refs):
+        score["cashier"] += 1
     if any(has_any(n, ("tai khoan nhan", "so tien coc", "thanh toan")) for n in folded_names):
         score["cashier"] += 2
     if any(r.get("in_dialog") for r in refs) and not any(str(r.get("input_type") or "") == "password" for r in refs):
@@ -260,23 +379,83 @@ RECEIVER_LABELS = ("tai khoan nhan", "tk nhan", "so tai khoan nhan", "receiver a
 AMOUNT_LABELS = ("muc coc", "so tien coc", "tien coc quy dinh", "deposit amount")
 
 
-def extract_receiver(text: str) -> tuple[str, str]:
-    return _value_after_label(text, RECEIVER_LABELS, ACCOUNT_RE)
+_COPY_TAIL_RE = re.compile(r"(?:(?<=[0-9A-Za-zđĐ.])|\s)Copy\s*$")
+_GENERIC_RECEIVER = ("tai khoan", "thu huong", "nguoi nhan", "ben nhan", "nhan coc", "stk", "account")
+_GENERIC_AMOUNT = ("coc", "ky quy", "dat truoc", "phai nop", "can nop", "phai tra", "deposit")
+_NOT_AMOUNT = ("so du", "balance", "con lai")
 
 
-def extract_amount(text: str) -> tuple[str, str]:
-    """Trả (chuỗi số đã chuẩn hóa chỉ còn chữ số, đoạn gốc như hiển thị)."""
+def _unique(vals: Sequence[tuple[str, str]]) -> tuple[str, str]:
+    distinct = {v for v, _ in vals}
+    return vals[0] if len(distinct) == 1 else ("", "")
+
+
+def _copy_lines(body: str) -> list[str]:
+    """Dòng giá trị có nút 'Copy' đi kèm (thẻ ví: chỉ các giá trị CẦN chép sang biểu mẫu mới có nút này)."""
+    return [_COPY_TAIL_RE.sub("", ln).strip() for ln in lines_of(body) if _COPY_TAIL_RE.search(ln)]
+
+
+def extract_receiver(text: str, body: str = "", exclude: Sequence[str] = ()) -> tuple[str, str]:
+    """Tài khoản nhận: (1) dòng sau nhãn quen thuộc; (2) dự phòng cấu trúc trong thân cận cảnh — giá trị dạng mã
+    tài khoản trên dòng có nút Copy, rồi dòng sau một nhãn chung 'tài khoản/thụ hưởng/người nhận'."""
+    val = _value_after_label(text, RECEIVER_LABELS, ACCOUNT_RE)
+    if val[0] and val[0] not in exclude:
+        return val
+    if not body:
+        return "", ""
+    hits = [(m.group(0), m.group(0)) for ln in _copy_lines(body) for m in ACCOUNT_RE.finditer(ln)
+            if m.group(0) not in exclude]
+    if hits:
+        return _unique(hits)
+    val = _value_after_label(body, _GENERIC_RECEIVER, ACCOUNT_RE)
+    return val if val[0] and val[0] not in exclude else ("", "")
+
+
+def extract_amount(text: str, body: str = "") -> tuple[str, str]:
+    """Trả (chuỗi số đã chuẩn hóa chỉ còn chữ số, đoạn gốc như hiển thị). Dự phòng như `extract_receiver`."""
     _, raw = _value_after_label(text, AMOUNT_LABELS, AMOUNT_RE)
-    return (digits(raw), raw) if raw else ("", "")
+    if raw:
+        return digits(raw), raw
+    if not body:
+        return "", ""
+    hits = []
+    for ln in _copy_lines(body):
+        rest = ACCOUNT_RE.sub(" ", ln)
+        for m in AMOUNT_RE.finditer(rest):
+            hits.append((digits(m.group(0)), m.group(0).strip()))
+    if hits:
+        return _unique(hits)
+    lines = lines_of(strip_copy_suffix(body))
+    for i, ln in enumerate(lines):
+        f = fold(ln)
+        if not has_any(f, _GENERIC_AMOUNT) or has_any(f, _NOT_AMOUNT):
+            continue
+        for seg in ([ln.split(":", 1)[1]] if ":" in ln else []) + ([lines[i + 1]] if i + 1 < len(lines) else []):
+            m = AMOUNT_RE.search(ACCOUNT_RE.sub(" ", seg))
+            if m:
+                return digits(m.group(0)), m.group(0).strip()
+    return "", ""
 
 
-def extract_drawer_digit(text: str) -> tuple[str, str]:
+_LABEL_DIGIT_RE = re.compile(r"^(?P<label>[^\d:：#]{2,60})[:：#]\s*(?P<d>\d)\s*\.?$")
+
+
+def extract_drawer_digit(text: str, body: str = "") -> tuple[str, str]:
+    """Chữ số ngăn kệ: (1) dòng 'ngăn kệ số: N'; (2) dự phòng cấu trúc — trong thân cận cảnh có đúng một dòng
+    dạng '<nhãn>: <một chữ số>' (thẻ mục lục). Bánh xoay của hộp khóa không mang dấu ':' nên không bị nhầm."""
     for ln in lines_of(text):
         f = fold(ln)
         m = re.search(r"ngan (?:ke|the|tu)?\s*(?:so)?\s*[:#]?\s*(\d)\b", f)
         if m and ("ngan ke" in f or "ke so" in f or "ngan so" in f):
             return m.group(1), ln
-    return "", ""
+    if not body:
+        return "", ""
+    hits = []
+    for ln in lines_of(body):
+        m = _LABEL_DIGIT_RE.match(ln.strip())
+        if m and not has_any(fold(m.group("label")), ("banh", "lan", "con lai", "sai", "buoc")):
+            hits.append((m.group("d"), ln.strip()))
+    return _unique(hits)
 
 
 # Không dùng \b ở đầu: innerText có thể dính 'vị trí 3LC-45' (span + strong liền nhau).
@@ -329,8 +508,12 @@ def stamp_from_unlock(text: str, statuses: Sequence[str] = ()) -> str:
 _REQUEST_HINTS = ("lay giup", "nho ban", "rut giup", "tim giup", "hay chon", "hay lay", "chon dung cuon")
 
 
-def extract_librarian_request(text: str) -> str:
-    """Câu dặn chọn sách (mô tả đặc điểm thị giác) — dùng làm `query` cho kênh thị giác."""
+def extract_librarian_request(text: str, body: str = "") -> str:
+    """Câu dặn chọn sách (mô tả đặc điểm thị giác) — dùng làm `query` cho kênh thị giác.
+
+    (1) dòng có cụm 'lấy giúp/nhờ bạn...'; (2) dự phòng cấu trúc: dòng văn xuôi dài nhất của thân cận cảnh
+    (người gọi chỉ đưa `body` khi cận cảnh là tờ giấy thuần chữ: không nút thao tác, không ô nhập, không chữ số ngăn).
+    """
     lines = lines_of(text)
     best = ""
     for i, ln in enumerate(lines):
@@ -341,6 +524,9 @@ def extract_librarian_request(text: str) -> str:
             cand = lines[i + 1]
         if len(cand) > len(best):
             best = cand
+    if not best and body:
+        prose = [ln for ln in lines_of(body) if len(ln) >= 25 and not _LABEL_DIGIT_RE.match(ln) and not STAMP_RE.search(ln)]
+        best = max(prose, key=len) if prose else ""
     return best[:600]
 
 
@@ -444,8 +630,10 @@ def resolve_target(snapshot: Mapping[str, Any], action: Mapping[str, Any]) -> tu
 
 # ----------------------------------------------------------------------------- nhận diện nút theo vai trò nghiệp vụ
 _CANCEL_RE = re.compile(r"\bhuy\b|doi an ban|tra (ve|lai) an ban|\bcancel\b|\babort\b")
-_RETRY_HINTS = ("thu lai", "gui lai", "thanh toan lai", "nop lai", "chua ghi nhan", "retry")
-_PROCEED_HINTS = ("bien lai", "otp", "da ghi nhan", "da ghi so", "da tru", "nhap ma", "proceed")
+_RETRY_HINTS = ("thu lai", "gui lai", "thanh toan lai", "nop lai", "chua ghi nhan", "retry", "chua thay", "chua co",
+                "lenh lai", "chuyen lai", "dat lai", "gui them")
+_PROCEED_HINTS = ("bien lai", "otp", "da ghi nhan", "da ghi so", "da tru", "nhap ma", "proceed", "bien nhan", "da co",
+                  "xac thuc", "sang buoc")
 
 
 def is_cancel_like(ref: Mapping[str, Any]) -> bool:

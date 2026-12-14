@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping
 
 from harness.agent.common import (
     fold,
+    is_grader_fault,
     form_controls,
     has_any,
     is_proceed_like,
@@ -47,8 +48,20 @@ def _err(code: str, detail: str) -> ExecuteResult:
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
     """Phân giải phần tử theo ngữ nghĩa WAI-ARIA, đối chiếu vân tay chống `STALE_REF` rồi thực thi thao tác.
 
+    Runtime gọi hàm này KHÔNG có lớp bảo vệ: mọi ngoại lệ bất ngờ được đổi thành EXEC_ERROR + quan sát lại
+    (một lỗi lập trình không được làm sập cả phòng). Lỗi hạ tầng máy chấm vẫn được ném tiếp.
+
     Kiểm nhanh: python -m pytest -q tests/public -k BrowserTools
     """
+    try:
+        return _execute(page, snapshot, action)
+    except Exception as e:  # noqa: BLE001
+        if is_grader_fault(e):
+            raise
+        return _err("EXEC_ERROR", f"lỗi thực thi bất ngờ ({type(e).__name__}) — quan sát lại")
+
+
+def _execute(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
     act_type = str(action.get("type") or "")
     if act_type == "navigate":
         try:
@@ -143,10 +156,23 @@ def verify_outcome(
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
 ) -> SubmitDecision:
-    """Phân loại kết cục sau khi bấm Thanh toán và đối soát Bảng sổ giao dịch đủ 5 cột (chống `V_DUP`)."""
+    """Phân loại kết cục sau khi bấm Thanh toán và đối soát Bảng sổ giao dịch đủ 5 cột (chống `V_DUP`).
+
+    Runtime gọi hàm này KHÔNG có lớp bảo vệ: lỗi bất ngờ -> ABORT_ERROR (an toàn nhất: không bao giờ gửi lại mù).
+    """
+    try:
+        return _verify(snapshot, ctx, tools)
+    except Exception as e:  # noqa: BLE001
+        if is_grader_fault(e):
+            raise
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR",  # type: ignore[typeddict-item]
+                "reason": f"lỗi đối soát bất ngờ ({type(e).__name__}) — dừng an toàn, không gửi lại"}
+
+
+def _verify(snapshot: Snapshot, ctx: StepContext, tools: Mapping[str, Callable[..., Any]]) -> SubmitDecision:
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
-    banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
+    banner = " ".join(str(a) for a in (snapshot.get("alerts") or [])) or str(ctx.get("last_banner") or "")
 
     def done(category: str, decision: str, reason: str, matches: int = 0) -> SubmitDecision:
         dec: SubmitDecision = {"category": category, "decision": decision, "reason": reason}  # type: ignore[typeddict-item]
